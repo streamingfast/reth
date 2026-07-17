@@ -21,7 +21,8 @@ pub mod prelude;
 
 pub use block_tracer::{FirehoseBlockTracer, GlobalTracerGuard};
 pub use chain_tracing::{
-    chain_tracing_config, set_chain_tracing_config, with_active_tracer, ChainTracingConfig,
+    chain_tracing_config, set_chain_tracing_config, suspend_tracing, with_active_tracer,
+    ChainTracingConfig, TracingSuspensionGuard,
 };
 pub use executor::{
     run_wrapped_block, take_traced_block_access_list, ChainHooks, FirehoseBlockExecutor,
