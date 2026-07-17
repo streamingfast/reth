@@ -59,6 +59,10 @@ pub struct PostTxGasAccounting {
     /// Wei credited to the beneficiary on top of `reward_gas_price * gas_used`, in the same
     /// `RewardTransactionFee` change.
     pub extra_reward: U256,
+    /// Wei credited to the beneficiary as the EIP-4844 blob fee, in its own `RewardBlobFee`
+    /// change right after the `RewardTransactionFee` one. Ethereum burns the blob fee, so this
+    /// is zero unless the chain credits it (BSC).
+    pub blob_fee_reward: U256,
 }
 
 impl PostTxGasAccounting {
@@ -69,12 +73,18 @@ impl PostTxGasAccounting {
             refund_gas_price: effective_gas_price,
             reward_gas_price: effective_gas_price.saturating_sub(base_fee as u128),
             extra_reward: U256::ZERO,
+            blob_fee_reward: U256::ZERO,
         }
     }
 
     /// Accounting for a transaction that moves no native balance for gas.
     pub const fn none() -> Self {
-        Self { refund_gas_price: 0, reward_gas_price: 0, extra_reward: U256::ZERO }
+        Self {
+            refund_gas_price: 0,
+            reward_gas_price: 0,
+            extra_reward: U256::ZERO,
+            blob_fee_reward: U256::ZERO,
+        }
     }
 }
 
@@ -1334,6 +1344,28 @@ impl<'a> FirehoseInspector<'a> {
                 new_balance,
                 Reason::RewardTransactionFee,
             );
+        }
+
+        // Chain override (BSC): the EIP-4844 blob fee is credited to the fee recipient instead
+        // of being burned. Geth emits it right after the tip credit with
+        // REASON_REWARD_BLOB_FEE (core/state_transition.go, `IsInBSC` branch).
+        if !accounting.blob_fee_reward.is_zero() {
+            // Old balance: the recipient's balance after the tip credit above (or the
+            // journal-derived post-tx balance when no tip was emitted).
+            let base = if sender == coinbase {
+                sender_balance + refund_amount
+            } else {
+                Self::resolve_post_tx_balance(
+                    coinbase,
+                    None,
+                    U256::ZERO,
+                    &self.tx_journal_snapshot,
+                    &mut get_pre_tx_balance,
+                )
+            };
+            let old_balance = base + reward_amount;
+            let new_balance = old_balance + accounting.blob_fee_reward;
+            self.tracer.on_balance_change(coinbase, old_balance, new_balance, Reason::RewardBlobFee);
         }
 
         // Emit nonce reset and code clearing for self-destructed accounts.

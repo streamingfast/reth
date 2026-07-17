@@ -4,6 +4,8 @@
 
 /// Block-level drop guard that manages the Firehose tracer lifecycle across validation.
 pub mod block_tracer;
+
+pub mod chain_tracing;
 /// Executor module with Firehose-aware block executors and EVM configs.
 pub mod executor;
 /// Resolves which finalized block a Firehose block event may advertise.
@@ -18,6 +20,9 @@ pub mod mapper;
 pub mod prelude;
 
 pub use block_tracer::{FirehoseBlockTracer, GlobalTracerGuard};
+pub use chain_tracing::{
+    chain_tracing_config, set_chain_tracing_config, with_active_tracer, ChainTracingConfig,
+};
 pub use executor::{
     run_wrapped_block, take_traced_block_access_list, ChainHooks, FirehoseBlockExecutor,
     FirehoseEvmConfig, FirehoseLiveHooks, FirehoseWrappedExecutor, LiveTracedEvm, NoChainHooks,
