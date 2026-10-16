@@ -6,6 +6,7 @@ mod gas;
 mod gas_boundary;
 mod native_log;
 mod precompile;
+mod recorded_precompile;
 mod scenario;
 mod selfdestruct;
 mod support;
