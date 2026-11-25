@@ -31,7 +31,7 @@ pub use executor::{
     FirehoseEvmConfig, FirehoseLiveHooks, FirehoseWrappedExecutor, LiveTracedEvm, NoChainHooks,
     NoPostTxExtras, NoPreTxAdjust, PostTxExtras, PreTxAdjust,
 };
-pub use finality::finalized_ref_for_block;
+pub use finality::{finalized_ref_for_block, finalized_ref_for_canonical_block};
 pub use firehose_tracer::types::FinalizedBlockRef;
 pub use init::{emit_genesis_block_on_empty_chain, init_blockchain};
 pub use inspector::{FramelessTx, PostTxGasAccounting};
