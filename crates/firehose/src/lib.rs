@@ -20,10 +20,10 @@ pub mod prelude;
 pub use block_tracer::{FirehoseBlockTracer, GlobalTracerGuard};
 pub use executor::{
     record_block_access_list, run_wrapped_block, BlockFees, ChainHooks, FirehoseBlockExecutor,
-    FirehoseEvmConfig, FirehoseLiveHooks, FirehoseWrappedExecutor, NoChainHooks, NoPostTxExtras,
-    NoPreTxAdjust, PostTxExtras, PreTxAdjust, TracedTransaction,
+    FirehoseEvmConfig, FirehoseLiveHooks, FirehoseWrappedExecutor, LiveChainHooks, NoChainHooks,
+    NoPostTxExtras, NoPreTxAdjust, PostBlockChanges, PostTxExtras, PreTxAdjust, TracedTransaction,
 };
-pub use finality::finalized_ref_for_block;
+pub use finality::{finalized_ref_for_block, finalized_ref_for_canonical_block};
 pub use firehose_tracer::types::FinalizedBlockRef;
 pub use init::{emit_genesis_block_on_empty_chain, init_blockchain};
 pub use inspector::{FirehoseInspector, FramelessTx, PostTxGasAccounting};
@@ -74,7 +74,7 @@ pub struct SynchronizedStdout {
 
 impl SynchronizedStdout {
     /// Creates a new `SynchronizedStdout` backed by the given lock.
-    pub fn new(lock: Arc<Mutex<()>>) -> Self {
+    pub const fn new(lock: Arc<Mutex<()>>) -> Self {
         Self { lock }
     }
 }
