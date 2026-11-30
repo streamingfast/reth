@@ -74,3 +74,7 @@ path = "tests/bal_pipeline.rs"
 [[test]]
 name = "post_block_hook"
 path = "tests/post_block_hook.rs"
+
+[[test]]
+name = "block_reward"
+path = "tests/block_reward.rs"
