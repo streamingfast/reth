@@ -1,8 +1,9 @@
 //! Regression test: staged sync emits the pre-Merge block and uncle rewards.
 //!
 //! The block executor credits the rewards in its finish, outside the EVM, so the inspector never
-//! sees them. The wrapper must emit one `RewardMineUncle` change per ommer, then the miner's
-//! `RewardMineBlock` change, in the order go-ethereum's ethash `accumulateRewards` applies them.
+//! sees them. Ethereum's post-block hook must emit one `RewardMineUncle` change per ommer, then the
+//! miner's `RewardMineBlock` change, in the order go-ethereum's ethash `accumulateRewards` applies
+//! them. The test runs the node's pipeline path, `FirehoseEvmConfig::batch_executor`.
 //!
 //! It lives in its own integration-test binary because it installs the process-wide tracer.
 
@@ -14,9 +15,9 @@ use evm2::evm::{AccountInfo, InMemoryDB};
 use firehose_tracer::pb::sf::ethereum::r#type::v2::{balance_change::Reason, BigInt};
 use reth_chainspec::{Chain, ChainSpec};
 use reth_ethereum_primitives::{Block, BlockBody};
-use reth_evm::execute::Executor;
+use reth_evm::{execute::Executor, ConfigureEvm};
 use reth_evm_ethereum::EthEvmConfig;
-use reth_firehose::FirehoseBlockExecutor;
+use reth_firehose::FirehoseEvmConfig;
 use reth_firehose_tests::parse_fire_block_for;
 use reth_primitives_traits::RecoveredBlock;
 
@@ -34,7 +35,7 @@ fn staged_sync_emits_uncle_rewards_then_the_block_reward() {
         .genesis(Default::default())
         .petersburg_activated()
         .build();
-    let evm_config = EthEvmConfig::new(Arc::new(chain_spec));
+    let evm_config = FirehoseEvmConfig::new(EthEvmConfig::new(Arc::new(chain_spec)));
 
     let miner_start = U256::from(7u64);
     let mut db = InMemoryDB::default();
@@ -59,8 +60,8 @@ fn staged_sync_emits_uncle_rewards_then_the_block_reward() {
         Vec::new(),
     );
 
-    let mut executor = FirehoseBlockExecutor::new(evm_config, db);
-    executor.execute_and_trace_one(&block).expect("execute_and_trace_one succeeds");
+    let mut executor = evm_config.batch_executor(db);
+    executor.execute_and_trace_one(&block, None).expect("execute_and_trace_one succeeds");
     // Reaching `into_state` confirms the last block passed validation, which flushes it.
     let state = executor.into_state();
     let fire_block = parse_fire_block_for(&buffer.get_bytes(), 100).expect("the block is emitted");

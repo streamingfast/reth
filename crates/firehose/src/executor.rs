@@ -35,6 +35,7 @@
 use std::{collections::HashMap, fmt::Debug, ops::DerefMut, sync::Arc};
 
 use crate::{
+    block_reward::PreMergeRewards,
     block_tracer::{FirehoseBlockTracer, GlobalTracerGuard},
     inspector::{FirehoseInspector, FramelessTx, PostTxGasAccounting},
     mapper,
@@ -99,8 +100,9 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     ///
     /// `evm` reads the state after the block's last transaction. Only read from it, through
     /// [`reth_evm::Evm::account_info`], which records nothing in the block access list. `block`
-    /// holds the block's number, coinbase, spec and chain id. The default captures nothing, so
-    /// Ethereum emits nothing extra.
+    /// holds the block's number, coinbase, spec, chain id and, on the pipeline path, ommers. The
+    /// default captures nothing. Ethereum's [`PreMergeRewards`] captures the pre-Merge block and
+    /// uncle rewards.
     ///
     /// The wrapper calls [`PostBlockChanges::emit`] on the result after `finish`, as the block's
     /// last changes: after the post-execution system calls and the withdrawal balance changes,
@@ -125,8 +127,9 @@ pub trait PostBlockChanges: Debug + Send {
     fn emit(&self, tracer: &mut firehose_tracer::Tracer, state: &BundleState);
 }
 
-/// No-op [`PostTxExtras`] used on Ethereum mainnet (and any chain whose fee distribution is
-/// already covered by the generic sender-refund + coinbase-tip emissions).
+/// No-op [`PostTxExtras`] for any chain whose fee distribution is already covered by the generic
+/// sender-refund + coinbase-tip emissions, and that has no pre-Merge history to reward (Ethereum
+/// uses [`PreMergeRewards`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoPostTxExtras;
 
@@ -182,7 +185,7 @@ impl<E: reth_evm::Evm> PreTxAdjust<E> for NoPreTxAdjust {
 }
 
 /// Block-level values the per-transaction accounting and [`PostTxExtras::capture_post_block`]
-/// need, read once from the EVM environment.
+/// need, read once from the EVM environment, plus the block's ommers.
 #[derive(Debug, Clone)]
 pub struct BlockFees {
     coinbase: Address,
@@ -193,6 +196,8 @@ pub struct BlockFees {
     blob_gas_price: Option<U256>,
     version: evm2::Version,
     spec: evm2::SpecId,
+    /// In block-body order. See [`Self::with_ommers`].
+    ommers: Vec<Ommer>,
 }
 
 impl BlockFees {
@@ -209,7 +214,18 @@ impl BlockFees {
             blob_gas_price,
             version,
             spec,
+            ommers: Vec::new(),
         }
+    }
+
+    /// Sets the block's ommers, in block-body order, for the pre-Merge uncle rewards.
+    ///
+    /// The environment does not carry them, so they stay empty unless the caller sets them from
+    /// the block body. [`run_wrapped_block`] does. The engine path does not need to: a post-Merge
+    /// block has no ommers.
+    pub fn with_ommers(mut self, ommers: Vec<Ommer>) -> Self {
+        self.ommers = ommers;
+        self
     }
 
     /// The block's beneficiary.
@@ -231,6 +247,20 @@ impl BlockFees {
     pub const fn spec(&self) -> evm2::SpecId {
         self.spec
     }
+
+    /// The block's ommers in block-body order, empty unless set by [`Self::with_ommers`].
+    pub fn ommers(&self) -> &[Ommer] {
+        &self.ommers
+    }
+}
+
+/// The parts of an ommer (uncle) header the pre-Merge uncle reward depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ommer {
+    /// The ommer's beneficiary, credited the uncle reward.
+    pub beneficiary: Address,
+    /// The ommer's block number.
+    pub number: u64,
 }
 
 /// A [`BlockExecutor`] wrapper that fires Firehose tracer hooks around a delegate executor.
@@ -706,7 +736,7 @@ fn emit_withdrawal_balance_changes<G: DerefMut<Target = firehose_tracer::Tracer>
     }
 }
 
-fn account_balance(evm: &mut impl reth_evm::Evm, address: Address) -> U256 {
+pub(crate) fn account_balance(evm: &mut impl reth_evm::Evm, address: Address) -> U256 {
     evm.account_info(&address).ok().flatten().map(|info| info.balance).unwrap_or_default()
 }
 
@@ -738,7 +768,8 @@ pub trait ChainHooks<F: ConfigureEvm>: Send + Sync + Clone + Unpin + 'static {
     >;
 }
 
-/// No-op [`ChainHooks`] for mainnet Ethereum — installs [`NoPostTxExtras`] / [`NoPreTxAdjust`].
+/// No-op [`ChainHooks`] — installs [`NoPostTxExtras`] / [`NoPreTxAdjust`]. It emits no pre-Merge
+/// rewards: the node's pipeline uses [`LiveChainHooks`] through [`FirehoseEvmConfig`].
 #[derive(Default, Debug, Clone, Copy)]
 pub struct NoChainHooks;
 
@@ -826,7 +857,7 @@ where
     Self: ConfigureEvm,
 {
     type PreTxAdjust = NoPreTxAdjust;
-    type PostTxExtras = NoPostTxExtras;
+    type PostTxExtras = PreMergeRewards;
 }
 
 impl<Inner> FirehoseLiveHooks for reth_evm::noop::NoopEvmConfig<Inner>
@@ -1073,7 +1104,17 @@ where
 {
     let evm_env: EvmEnvFor<F> =
         evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
-    let fees = BlockFees::new(&evm_env);
+    let ommers = block
+        .body()
+        .ommers()
+        .map(|ommers| {
+            ommers
+                .iter()
+                .map(|header| Ommer { beneficiary: header.beneficiary(), number: header.number() })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fees = BlockFees::new(&evm_env).with_ommers(ommers);
     let evm = evm_config.block_executor_factory().evm_with_env(database, evm_env);
     let ctx =
         evm_config.context_for_block(block.sealed_block()).map_err(BlockExecutionError::other)?;
