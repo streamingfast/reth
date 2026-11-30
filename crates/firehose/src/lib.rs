@@ -18,13 +18,13 @@ pub mod mapper;
 /// Prelude module with common imports and utilities.
 pub mod prelude;
 
-pub use block_reward::PreMergeRewards;
+pub use block_reward::capture_pre_merge_rewards;
 pub use block_tracer::{FirehoseBlockTracer, GlobalTracerGuard};
 pub use executor::{
-    record_block_access_list, run_wrapped_block, BlockFees, ChainHooks, FirehoseBlockExecutor,
-    FirehoseEvmConfig, FirehoseLiveHooks, FirehoseWrappedExecutor, LiveChainHooks, NoChainHooks,
-    NoPostTxExtras, NoPreTxAdjust, Ommer, PostBlockChanges, PostTxExtras, PreTxAdjust,
-    TracedTransaction,
+    record_block_access_list, run_wrapped_block, BlockFees, ChainHooks, EthPostTxExtras,
+    FirehoseBlockExecutor, FirehoseEvmConfig, FirehoseLiveHooks, FirehoseWrappedExecutor,
+    LiveChainHooks, NoChainHooks, NoPostTxExtras, NoPreTxAdjust, Ommer, PostBlockChanges,
+    PostTxExtras, PreTxAdjust, TracedTransaction,
 };
 pub use finality::{finalized_ref_for_block, finalized_ref_for_canonical_block};
 pub use firehose_tracer::types::FinalizedBlockRef;

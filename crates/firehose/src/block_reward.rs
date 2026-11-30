@@ -1,11 +1,8 @@
 //! Pre-Merge block and uncle rewards, which the block executor credits in its `finish`, outside
 //! the EVM, where the Firehose inspector cannot see them.
 
-use std::ops::DerefMut;
-
 use crate::{
-    executor::{account_balance, BlockFees, Ommer, PostBlockChanges, PostTxExtras},
-    inspector::FirehoseInspector,
+    executor::{account_balance, BlockFees, Ommer, PostBlockChanges},
     prelude::warn,
 };
 use alloy_primitives::{Address, U256};
@@ -13,52 +10,35 @@ use evm2::block::ethereum::execution::{block_reward, ommer_reward};
 use firehose_tracer::pb::sf::ethereum::r#type::v2::balance_change::Reason;
 use reth_trie_common::bundle_state::BundleState;
 
-/// [`PostTxExtras`] that emits the pre-Merge block reward (`RewardMineBlock`) and uncle rewards
-/// (`RewardMineUncle`), in the order Geth's ethash `accumulateRewards` applies them. Ethereum's
-/// [`crate::FirehoseLiveHooks`] use it.
+/// Captures the pre-Merge block reward (`RewardMineBlock`) and uncle rewards (`RewardMineUncle`),
+/// emitted in the order Geth's ethash `accumulateRewards` applies them. Meant to be returned from
+/// [`crate::PostTxExtras::capture_post_block`], as [`crate::EthPostTxExtras`] does: a chain with
+/// its own [`crate::PostTxExtras`] and a pre-Merge history calls it from its hook.
 ///
-/// The uncle rewards need the block's ommers in [`BlockFees`], which [`crate::run_wrapped_block`]
-/// sets. Without them, only the coinbase's `RewardMineBlock` change is emitted. A chain with its
-/// own [`PostTxExtras`] and a pre-Merge history can call this one from its
-/// [`PostTxExtras::capture_post_block`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PreMergeRewards;
-
-impl<E: reth_evm::Evm> PostTxExtras<E> for PreMergeRewards {
-    #[inline]
-    fn emit_post_tx_extras<G: DerefMut<Target = firehose_tracer::Tracer>>(
-        &self,
-        _evm: &mut E,
-        _inspector: &FirehoseInspector<G>,
-        _gas_used: u64,
-        _base_fee: u64,
-    ) {
+/// Reads the balance of each credited account from `evm`, the state before the inner finish.
+/// Returns `None` from the Merge on, which has no static reward. The uncle rewards need the
+/// block's ommers in [`BlockFees`], which [`crate::run_wrapped_block`] sets. Without them, only
+/// the coinbase's `RewardMineBlock` change is emitted.
+pub fn capture_pre_merge_rewards(
+    evm: &mut impl reth_evm::Evm,
+    block: &BlockFees,
+) -> Option<Box<dyn PostBlockChanges>> {
+    let base = base_block_reward(block.spec());
+    if base == 0 {
+        return None;
     }
-
-    /// Computes the reward credits and reads the balance of each credited account. Returns `None`
-    /// from the Merge on, which has no static reward.
-    fn capture_post_block(
-        &self,
-        evm: &mut E,
-        block: &BlockFees,
-    ) -> Option<Box<dyn PostBlockChanges>> {
-        let base = base_block_reward(block.spec());
-        if base == 0 {
-            return None;
+    let credits = reward_credits(base, block.block_number(), block.coinbase(), block.ommers());
+    let mut balances_before = Vec::<(Address, U256)>::new();
+    for credit in &credits {
+        if !balances_before.iter().any(|(address, _)| *address == credit.address) {
+            balances_before.push((credit.address, account_balance(evm, credit.address)));
         }
-        let credits = reward_credits(base, block.block_number(), block.coinbase(), block.ommers());
-        let mut balances_before = Vec::<(Address, U256)>::new();
-        for credit in &credits {
-            if !balances_before.iter().any(|(address, _)| *address == credit.address) {
-                balances_before.push((credit.address, account_balance(evm, credit.address)));
-            }
-        }
-        Some(Box::new(BlockRewardChanges { credits, balances_before }))
     }
+    Some(Box::new(BlockRewardChanges { credits, balances_before }))
 }
 
 /// The pre-Merge block reward credits and the pre-finish balance of each account they credit,
-/// captured by [`PreMergeRewards`].
+/// captured by [`capture_pre_merge_rewards`].
 #[derive(Debug)]
 struct BlockRewardChanges {
     /// In the order Geth applies them. See [`reward_credits`].
@@ -226,7 +206,7 @@ mod tests {
         Ommer { beneficiary, number }
     }
 
-    /// Captured state built the way [`PreMergeRewards::capture_post_block`] builds it.
+    /// Captured state built the way [`capture_pre_merge_rewards`] builds it.
     fn captured(base: u128, ommers: &[Ommer], balance: U256) -> BlockRewardChanges {
         let credits = reward_credits(base, 100, MINER, ommers);
         let mut balances_before = Vec::<(Address, U256)>::new();

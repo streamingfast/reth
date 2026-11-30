@@ -35,7 +35,7 @@
 use std::{collections::HashMap, fmt::Debug, ops::DerefMut, sync::Arc};
 
 use crate::{
-    block_reward::PreMergeRewards,
+    block_reward::capture_pre_merge_rewards,
     block_tracer::{FirehoseBlockTracer, GlobalTracerGuard},
     inspector::{FirehoseInspector, FramelessTx, PostTxGasAccounting},
     mapper,
@@ -101,7 +101,7 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     /// `evm` reads the state after the block's last transaction. Only read from it, through
     /// [`reth_evm::Evm::account_info`], which records nothing in the block access list. `block`
     /// holds the block's number, coinbase, spec, chain id and, on the pipeline path, ommers. The
-    /// default captures nothing. Ethereum's [`PreMergeRewards`] captures the pre-Merge block and
+    /// default captures nothing. Ethereum's [`EthPostTxExtras`] captures the pre-Merge block and
     /// uncle rewards.
     ///
     /// The wrapper calls [`PostBlockChanges::emit`] on the result after `finish`, as the block's
@@ -129,7 +129,7 @@ pub trait PostBlockChanges: Debug + Send {
 
 /// No-op [`PostTxExtras`] for any chain whose fee distribution is already covered by the generic
 /// sender-refund + coinbase-tip emissions, and that has no pre-Merge history to reward (Ethereum
-/// uses [`PreMergeRewards`]).
+/// uses [`EthPostTxExtras`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoPostTxExtras;
 
@@ -142,6 +142,32 @@ impl<E: reth_evm::Evm> PostTxExtras<E> for NoPostTxExtras {
         _gas_used: u64,
         _base_fee: u64,
     ) {
+    }
+}
+
+/// Ethereum's [`PostTxExtras`]: the generic sender-refund + coinbase-tip emissions cover its fee
+/// distribution, so it adds no per-transaction change. After the block, it captures the pre-Merge
+/// block and uncle rewards with [`capture_pre_merge_rewards`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EthPostTxExtras;
+
+impl<E: reth_evm::Evm> PostTxExtras<E> for EthPostTxExtras {
+    #[inline]
+    fn emit_post_tx_extras<G: DerefMut<Target = firehose_tracer::Tracer>>(
+        &self,
+        _evm: &mut E,
+        _inspector: &FirehoseInspector<G>,
+        _gas_used: u64,
+        _base_fee: u64,
+    ) {
+    }
+
+    fn capture_post_block(
+        &self,
+        evm: &mut E,
+        block: &BlockFees,
+    ) -> Option<Box<dyn PostBlockChanges>> {
+        capture_pre_merge_rewards(evm, block)
     }
 }
 
@@ -857,7 +883,7 @@ where
     Self: ConfigureEvm,
 {
     type PreTxAdjust = NoPreTxAdjust;
-    type PostTxExtras = PreMergeRewards;
+    type PostTxExtras = EthPostTxExtras;
 }
 
 impl<Inner> FirehoseLiveHooks for reth_evm::noop::NoopEvmConfig<Inner>

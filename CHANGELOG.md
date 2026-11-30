@@ -15,9 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (`REASON_REWARD_MINE_UNCLE`) as block-level balance changes, in go-ethereum's order
   ([streamingfast/reth#97](https://github.com/streamingfast/reth/pull/97)). The executor credits
   them outside the EVM, so proof-of-work blocks synced from genesis were missing them. Ethereum's
-  Firehose hooks now use the new `PreMergeRewards` post-block hook, and `BlockFees` carries the
-  block's ommers on the pipeline path. A chain with its own `PostTxExtras` and a pre-Merge history
-  can delegate to `PreMergeRewards`.
+  Firehose hooks now use the new `EthPostTxExtras`, whose post-block hook captures the rewards, and
+  `BlockFees` carries the block's ommers on the pipeline path. A chain with its own `PostTxExtras`
+  and a pre-Merge history can return `capture_pre_merge_rewards` from its `capture_post_block`.
 
 ## reth-v2.11.0-fh3.1-2
 
