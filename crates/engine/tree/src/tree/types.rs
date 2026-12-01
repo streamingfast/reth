@@ -67,6 +67,37 @@ where
     }
 }
 
+impl<Evm: ConfigureEvm> ExecutionEnv<Evm> {
+    /// Creates an [`ExecutionEnv`] without txpool prewarming data.
+    ///
+    /// For engine validators outside this crate, which cannot set `pool_seeds`. Prewarming then
+    /// warms the block's own transactions only and records no reusable pool results.
+    #[expect(clippy::too_many_arguments)]
+    pub const fn without_txpool_prewarming(
+        evm_env: EvmEnvFor<Evm>,
+        hash: B256,
+        parent_hash: B256,
+        parent_state_root: B256,
+        transaction_count: usize,
+        gas_used: u64,
+        withdrawals: Option<Vec<Withdrawal>>,
+        decoded_bal: Option<Arc<DecodedBal>>,
+    ) -> Self {
+        Self {
+            evm_env,
+            hash,
+            parent_hash,
+            parent_state_root,
+            transaction_count,
+            gas_used,
+            withdrawals,
+            decoded_bal,
+            txpool_snapshot: None,
+            pool_seeds: None,
+        }
+    }
+}
+
 /// Result of block or payload validation.
 pub type ValidationOutcome<N, E = InsertPayloadError<BlockTy<N>>> = Result<ValidationOutput<N>, E>;
 
