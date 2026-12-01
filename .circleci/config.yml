@@ -131,10 +131,12 @@ jobs:
           # repositories, and this one also serves vendored actions the checks need, so replace only
           # secure-runner in a copy at the sha the workflows pin, reusing the no-op action from the
           # step above. When re-applying this CI patch, move TEMPOXYZ_GH_ACTIONS_SHA with that pin;
-          # the guard below names any mismatch.
+          # the guard below names any mismatch. It skips cyclops-audit.yml, which act never runs and
+          # which pins its own sha since v2.8.0.
           command: |
-            readonly TEMPOXYZ_GH_ACTIONS_SHA="ee2960a6cc25d99bda45614135bfe1197d879bac"
-            if grep -rhoE 'tempoxyz/gh-actions/[^@ ]+@[0-9a-f]{40}' .github/workflows/ \
+            readonly TEMPOXYZ_GH_ACTIONS_SHA="d5402286a7abdfb7232173b3228d56473feb8a66"
+            if grep -rhoE --exclude=cyclops-audit.yml \
+                'tempoxyz/gh-actions/[^@ ]+@[0-9a-f]{40}' .github/workflows/ \
                 | grep -v "@${TEMPOXYZ_GH_ACTIONS_SHA}\$"; then
               echo "workflows pin tempoxyz/gh-actions at a sha other than ${TEMPOXYZ_GH_ACTIONS_SHA}" >&2
               exit 1
@@ -176,10 +178,15 @@ jobs:
             fi
 
             act_env=(--env "RUSTC_WRAPPER=" --env "GITHUB_BASE_REF=${base_ref}")
+            act_opts=()
             if [ "<< parameters.wf >>" = "unit.yml" ] && [ "$target_job" = "state" ]; then
               # EF tests use Rayon internally, so unrestricted nextest processes multiply
               # runnable threads and starve valid_blocks past its upstream timeout.
               act_env+=(--env "NEXTEST_TEST_THREADS=2")
+              # The job sets TMPDIR to /dev/shm for the whole build and test run (upstream
+              # paradigmxyz/reth#27851). Docker's 64 MB default /dev/shm cannot hold the compiler's
+              # temporary files, so give it a GitHub-runner-sized tmpfs.
+              act_opts+=(--container-options "--shm-size=8g")
             fi
             if [ "$event_name" != "pull_request" ]; then
               act_env+=(
@@ -194,6 +201,7 @@ jobs:
               -P "ubuntu-latest=catthehacker/ubuntu@sha256:b839c14c4410998529ec18f951262bdf87a2b23bc1467304d07b491b9455e074" \
               --concurrent-jobs << parameters.concurrent_jobs >> \
               "${act_env[@]}" \
+              "${act_opts[@]}" \
               -s GITHUB_TOKEN="${MISE_GITHUB_TOKEN:?missing restricted read-only GitHub token}" \
               --local-repository "mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba=/tmp/noop-action" \
               --local-repository "Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6=/tmp/noop-action" \

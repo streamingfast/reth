@@ -22,7 +22,8 @@ use reth_db::{
     lockfile::StorageLock,
     static_file::{
         iter_static_files, BlockHashMask, HeaderMask, HeaderWithHashMask, ReceiptMask,
-        StaticFileCursor, StorageChangesetMask, TransactionMask, TransactionSenderMask,
+        StaticFileCursor, StaticFileEntry, StorageChangesetMask, TransactionMask,
+        TransactionSenderMask,
     },
 };
 use reth_db_api::{
@@ -459,11 +460,11 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         let Some(metrics) = &self.metrics else { return Ok(()) };
 
         let static_files = iter_static_files(&self.path).map_err(ProviderError::other)?;
-        for (segment, headers) in &*static_files {
+        for (segment, files) in &*static_files {
             let mut entries = 0;
             let mut size = 0;
 
-            for (block_range, _) in headers {
+            for StaticFileEntry { block_range, .. } in files {
                 let fixed_block_range = self.find_fixed_range(segment, block_range.start());
                 let jar_provider = self
                     .get_segment_provider_for_range(segment, || Some(fixed_block_range), None)?
@@ -475,7 +476,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                 size += jar_provider.size() as u64;
             }
 
-            metrics.record_segment(segment, size, headers.len(), entries);
+            metrics.record_segment(segment, size, files.len(), entries);
         }
 
         Ok(())
@@ -594,7 +595,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                     revert.storage_revert.into_iter().map(move |(key, revert_to_slot)| {
                         StorageBeforeTx {
                             address: revert.address,
-                            key: B256::from(key.to_be_bytes()),
+                            key: key.into(),
                             value: revert_to_slot.to_previous_value(),
                         }
                     })
@@ -1250,21 +1251,24 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         let mut indexes = self.indexes.write();
         indexes.clear();
 
-        for (segment, headers) in &*iter_static_files(&self.path).map_err(ProviderError::other)? {
+        for (segment, files) in &*iter_static_files(&self.path).map_err(ProviderError::other)? {
             // Update first and last block for each segment
             //
-            // It's safe to call `expect` here, because every segment has at least one header
+            // It's safe to call `expect` here, because every segment has at least one file
             // associated with it.
-            let min_block_range = Some(headers.first().expect("headers are not empty").0);
-            let max_block = headers.last().expect("headers are not empty").0.end();
+            let min_block_range = Some(files.first().expect("files are not empty").block_range);
+            let max_block = files.last().expect("files are not empty").block_range.end();
 
             let mut expected_block_ranges_by_max_block = BTreeMap::default();
             let mut available_block_ranges_by_max_tx = None;
 
-            for (block_range, header) in headers {
+            for StaticFileEntry { file_range, block_range, header } in files {
                 // Update max expected block -> expected_block_range index
-                expected_block_ranges_by_max_block
-                    .insert(header.expected_block_end(), header.expected_block_range());
+                //
+                // Keyed by the range the file is named after, as `update_index` does. The header's
+                // expected range may start later than the name: `init_genesis` moves the first
+                // changeset file's expected start to a non-zero genesis block.
+                expected_block_ranges_by_max_block.insert(file_range.end(), *file_range);
 
                 // Update max tx -> block_range index
                 if let Some(tx_range) = header.tx_range() {
@@ -1539,6 +1543,18 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                     return false;
                 }
 
+                // With `Full` sender recovery the engine persists blocks without senders, but
+                // only the sender recovery stage and the pruner write the `Full` prune checkpoint.
+                // A node that never ran the pipeline has none until the pruner first runs, which
+                // the block interval, the minimum pruning distance, or a lagging ExEx can delay.
+                // With no senders on disk, checking would unwind to genesis.
+                if provider.prune_modes_ref().sender_recovery.is_some_and(|mode| mode.is_full()) &&
+                    self.get_highest_static_file_tx(segment).is_none()
+                {
+                    debug!(target: "reth::providers::static_file", ?segment, "Skipping senders segment: configured as fully pruned and empty");
+                    return false;
+                }
+
                 true
             }
             StaticFileSegment::AccountChangeSets => {
@@ -1570,6 +1586,29 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
             .ok()
             .flatten()
             .is_some_and(|checkpoint| checkpoint.prune_mode.is_full())
+    }
+
+    /// Returns the first transaction number after `block`, or `None` if it can't be derived.
+    ///
+    /// Falls back to the `Bodies` prune checkpoint when bodies through `block` were never stored,
+    /// e.g. below a snap sync pivot, where transaction numbers restart at 0.
+    fn next_tx_num_after<Provider>(
+        provider: &Provider,
+        block: BlockNumber,
+    ) -> ProviderResult<Option<TxNumber>>
+    where
+        Provider: BlockReader + PruneCheckpointReader,
+    {
+        if let Some(indices) = provider.block_body_indices(block)? {
+            return Ok(Some(indices.next_tx_num()))
+        }
+        Ok(provider
+            .get_prune_checkpoint(PruneSegment::Bodies)?
+            .filter(|pruned| {
+                pruned.tx_number.is_none() &&
+                    pruned.block_number.is_some_and(|pruned| pruned >= block)
+            })
+            .map(|_| 0))
     }
 
     /// Checks consistency of the latest static file segment and throws an
@@ -1806,8 +1845,13 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
             StaticFileSegment::Transactions |
             StaticFileSegment::Receipts |
             StaticFileSegment::TransactionSenders => {
-                if let Some(block) = provider.block_body_indices(checkpoint_block_number)? {
-                    let number = highest_static_file_entry - block.last_tx_num();
+                if let Some(next_tx_num) =
+                    Self::next_tx_num_after(provider, checkpoint_block_number)?
+                {
+                    // `last_tx_num()` saturates to zero for an empty genesis block, but row zero
+                    // belongs to the first non-empty block and must be removed as well.
+                    let number =
+                        highest_static_file_entry.saturating_add(1).saturating_sub(next_tx_num);
                     debug!(target: "reth::providers::static_file", prune_count = number, checkpoint_block_number, "Pruning transaction based segment");
 
                     match segment {
@@ -1990,6 +2034,11 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
     /// Returns `0` if no history has been expired.
     pub fn earliest_history_height(&self) -> BlockNumber {
         self.earliest_history_height.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the earliest available block number, matching what [`Self::initialize_index`] derives.
+    pub(crate) fn set_earliest_history_height(&self, block: BlockNumber) {
+        self.earliest_history_height.store(block, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Gets the lowest static file's block range if it exists for a static file segment.
@@ -3150,6 +3199,44 @@ mod tests {
     use crate::{providers::StaticFileProvider, BlockHashReader, StaticFileProviderBuilder};
 
     #[test]
+    fn recovery_prunes_transaction_zero_at_empty_genesis() -> eyre::Result<()> {
+        use crate::{
+            test_utils::create_test_provider_factory, StaticFileProviderFactory,
+            TransactionsProvider,
+        };
+        use alloy_consensus::{SignableTransaction, TxLegacy};
+        use alloy_primitives::Signature;
+        use reth_db::{tables, transaction::DbTxMut};
+
+        let factory = create_test_provider_factory();
+        let provider = factory.provider_rw()?;
+        provider.tx_ref().put::<tables::BlockBodyIndices>(0, Default::default())?;
+        provider.commit()?;
+
+        let static_files = factory.static_file_provider();
+        let segment = StaticFileSegment::Transactions;
+        let tx = TxLegacy::default().into_signed(Signature::test_signature()).into();
+        {
+            let mut writer = static_files.latest_writer(segment)?;
+            writer.increment_block(0)?;
+            writer.increment_block(1)?;
+            writer.append_transaction(0, &tx)?;
+            writer.commit()?;
+        }
+        assert!(static_files.transaction_by_id(0)?.is_some());
+
+        assert_eq!(static_files.check_consistency(&factory.provider()?)?, None);
+        assert_eq!(static_files.get_highest_static_file_block(segment), Some(0));
+        assert!(static_files.transaction_by_id(0)?.is_none());
+
+        let mut writer = static_files.latest_writer(segment)?;
+        writer.increment_block(1)?;
+        writer.append_transaction(0, &tx)?;
+        writer.commit()?;
+        Ok(())
+    }
+
+    #[test]
     fn stale_cache_fill_does_not_survive_index_reinitialization() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let static_files: StaticFileProvider<EthPrimitives> =
@@ -3158,7 +3245,7 @@ mod tests {
                 .with_blocks_per_file_for_segment(StaticFileSegment::Receipts, 2)
                 .build()?;
 
-        let hash_0 = B256::from([0x10; 32]);
+        let hash_0 = B256::repeat_byte(0x10);
         let header_0 = Header { number: 0, ..Default::default() };
         {
             let mut writer = static_files.latest_writer(StaticFileSegment::Headers)?;
@@ -3196,7 +3283,7 @@ mod tests {
 
         // Publish a newer snapshot of the same header jar, then simulate unrelated segment
         // pruning invalidating the whole cache while the old load remains in flight.
-        let hash_1 = B256::from([0x11; 32]);
+        let hash_1 = B256::repeat_byte(0x11);
         let header_1 = Header { number: 1, ..Default::default() };
         {
             let mut writer = static_files.latest_writer(StaticFileSegment::Headers)?;
@@ -3221,7 +3308,7 @@ mod tests {
         let (static_dir, _) = create_test_static_files_dir();
         let static_files: StaticFileProvider<EthPrimitives> =
             StaticFileProviderBuilder::read_write(&static_dir).with_blocks_per_file(10).build()?;
-        let hash = B256::from([0x10; 32]);
+        let hash = B256::repeat_byte(0x10);
         {
             let mut writer = static_files.latest_writer(StaticFileSegment::Headers)?;
             writer.append_header(&Header::default(), &hash)?;
@@ -3265,6 +3352,46 @@ mod tests {
         assert!(static_files.map.is_empty());
         assert_eq!(static_files.block_hash(0)?, Some(hash));
 
+        Ok(())
+    }
+
+    /// The first changeset file of a chain whose genesis is not at a file boundary starts at the
+    /// genesis block (`SegmentHeader::set_expected_block_start`) but keeps its fixed-range name.
+    /// An index rebuilt from disk must find it under that name.
+    #[test]
+    fn index_finds_file_whose_header_starts_after_its_name() -> eyre::Result<()> {
+        let (static_dir, _) = create_test_static_files_dir();
+        let segment = StaticFileSegment::AccountChangeSets;
+        let genesis = 510;
+        {
+            let static_files: StaticFileProvider<EthPrimitives> =
+                StaticFileProviderBuilder::read_write(&static_dir)
+                    .with_blocks_per_file(100)
+                    .build()?;
+            let mut writer = static_files.get_writer(genesis, segment)?;
+            writer.user_header_mut().set_expected_block_start(genesis);
+            writer.append_account_changeset(Vec::new(), genesis)?;
+            writer.commit()?;
+        }
+
+        let static_files: StaticFileProvider<EthPrimitives> =
+            StaticFileProviderBuilder::read_write(&static_dir).with_blocks_per_file(100).build()?;
+        assert_eq!(
+            static_files.find_fixed_range(segment, genesis),
+            SegmentRangeInclusive::new(500, 599)
+        );
+        assert_eq!(static_files.get_highest_static_file_block(segment), Some(genesis));
+        assert_eq!(static_files.latest_writer(segment)?.next_block_number(), genesis + 1);
+
+        // Also when opened without a genesis number and with another `blocks_per_file`, as
+        // `db stats` opens it: the name is the source of the range, not the configuration.
+        let static_files: StaticFileProvider<EthPrimitives> =
+            StaticFileProvider::read_only(&static_dir)?;
+        assert_eq!(
+            static_files.find_fixed_range(segment, genesis),
+            SegmentRangeInclusive::new(500, 599)
+        );
+        assert_eq!(static_files.get_highest_static_file_block(segment), Some(genesis));
         Ok(())
     }
 
