@@ -7,6 +7,19 @@ This changelog covers Firehose-specific changes only. For upstream reth changes,
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## op-reth-v2.11.0-fh3.1-1
+
+### Fixed
+
+- `FirehoseWrappedExecutor` traces a transaction applied without the EVM (OP Stack post-exec `0x7D`
+  transaction, flagged by the new `PreTxAdjust::is_non_evm_tx`) with a zero-gas root call, so the
+  tracer keeps its receipt and status, and skips the post-tx balance changes and chain extras that
+  read the previous transaction's EVM context.
+- The sender's `GasRefund` balance change can include a chain-specific refund that is not priced per
+  gas: the new `PostTxExtras::extra_sender_refund` hook (default zero) feeds the new
+  `extra_sender_refund` argument of `process_post_tx_balance_changes`. OP Stack uses it for the
+  operator fee of the unused gas.
+
 ## op-reth-v2.11.0-fh3.1
 
 ### Changed

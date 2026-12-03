@@ -1079,6 +1079,7 @@ impl<'a> FirehoseInspector<'a> {
         effective_gas_price: u128,
         base_fee: u64,
         committed_log_count: u32,
+        extra_sender_refund: U256,
         mut get_pre_tx_balance: F,
     ) where
         F: FnMut(Address) -> U256,
@@ -1087,7 +1088,11 @@ impl<'a> FirehoseInspector<'a> {
 
         let gas_buy_cost = U256::from(gas_limit) * U256::from(effective_gas_price);
         let remaining_gas = gas_limit.saturating_sub(gas_used);
-        let refund_amount = U256::from(remaining_gas) * U256::from(effective_gas_price);
+        // `extra_sender_refund` is a chain-specific part of the refund that is not priced per gas
+        // (OP Stack: the operator fee of the unused gas). It joins the single `GasRefund` change so
+        // the traced sender balance matches the state change.
+        let refund_amount =
+            U256::from(remaining_gas) * U256::from(effective_gas_price) + extra_sender_refund;
 
         // Derive sender's balance after execution (before gas refund). Seed with the
         // post-pre-exec balance captured at root call entry — this is the only reliable
@@ -1109,7 +1114,7 @@ impl<'a> FirehoseInspector<'a> {
         // Gas refund to sender: reimburse unused gas at effective_gas_price.
         // gas_used from ExecutionResult already accounts for the capped refund counter,
         // so remaining_gas = gas_limit - gas_used includes both unspent gas and EVM refunds.
-        if remaining_gas > 0 {
+        if remaining_gas > 0 || !extra_sender_refund.is_zero() {
             let new_balance = sender_balance + refund_amount;
             self.tracer.on_balance_change(sender, sender_balance, new_balance, Reason::GasRefund);
         }
@@ -1694,6 +1699,7 @@ pub trait FirehoseInspectorApi {
         effective_gas_price: u128,
         base_fee: u64,
         committed_log_count: u32,
+        extra_sender_refund: U256,
         get_pre_tx_balance: &mut dyn FnMut(Address) -> U256,
     );
 
@@ -1731,6 +1737,7 @@ impl<'a> FirehoseInspectorApi for FirehoseInspector<'a> {
         effective_gas_price: u128,
         base_fee: u64,
         committed_log_count: u32,
+        extra_sender_refund: U256,
         get_pre_tx_balance: &mut dyn FnMut(Address) -> U256,
     ) {
         self.process_post_tx_balance_changes(
@@ -1741,6 +1748,7 @@ impl<'a> FirehoseInspectorApi for FirehoseInspector<'a> {
             effective_gas_price,
             base_fee,
             committed_log_count,
+            extra_sender_refund,
             |addr| get_pre_tx_balance(addr),
         );
     }
