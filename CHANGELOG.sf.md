@@ -9,6 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Added
+
+- Backport upstream reth #27329: add `--engine.backfill-threshold` (env `RETH_ENGINE_BACKFILL_THRESHOLD`),
+  the largest gap between the local head and the forkchoice head that is closed by downloading
+  blocks instead of starting a pipeline (backfill) run. The default stays 32; values are clamped to
+  1024 and the block buffer grows to twice the threshold. Chains with short block times (Base,
+  200ms) can raise it so a slow pipeline cycle no longer leaves a gap larger than the threshold,
+  which kept the node in back-to-back pipeline runs and the rollup in EL sync.
+
 ### Fixed
 
 - Stop the staged-sync (pipeline) path from advertising every replayed block as final. It stamped
