@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The `reth` binary launches with upstream's selectable backfill (staged pipeline, or snap sync
   with `--snap.v2`). Snap sync downloads state without executing blocks, so it produces no
   Firehose blocks for the range it skips.
+- Carries the staged-sync finality fix of `op-reth-v2.9.0-fh3.1-1`
+  ([streamingfast/reth#112](https://github.com/streamingfast/reth/pull/112)): the Execution stage
+  advertises the node's real finalized head instead of marking every replayed block as final.
 
 ## op-reth-v2.10.0-fh3.1
 
@@ -29,6 +32,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   bounded `eth_callMany`, `trace_callMany`, `debug_traceCallMany` and `eth_callBundle`), the
   `--txpool.enforce-tracked-nonce` flag, and execution cache and static file fixes. No Firehose
   code changed.
+
+## op-reth-v2.9.0-fh3.1-1
+
+### Fixed
+
+- Stop the staged-sync (pipeline) path from advertising every replayed block as final. It stamped
+  each block with its own number as the finalized block, but the pipeline also replays unsafe
+  blocks (on OP Stack it backfills to the unsafe head, and on L1 it does so when the consensus
+  client reports no finalized block), so Firehose LIB could run past real finality. The Execution
+  stage now reads the node's finalized head and each block advertises it, or itself when the
+  finalized head is at or above it, and nothing when the node has no finalized head. Ported from
+  [streamingfast/reth#110](https://github.com/streamingfast/reth/pull/110).
 
 ## op-reth-v2.9.0-fh3.1
 
