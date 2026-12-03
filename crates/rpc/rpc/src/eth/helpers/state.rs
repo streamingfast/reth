@@ -35,6 +35,7 @@ mod tests {
         Address, StorageKey, StorageValue, B256, U256,
     };
     use alloy_rpc_types_eth::TransactionRequest;
+    use alloy_serde::JsonStorageKey;
     use reth_chainspec::ChainSpec;
     use reth_ethereum_primitives::Block;
     use reth_evm_ethereum::EthEvmConfig;
@@ -49,6 +50,7 @@ mod tests {
         EthApiTypes,
     };
     use reth_rpc_eth_types::{EthApiSettings, EthStateCache, PendingBlock};
+    use reth_rpc_server_types::constants::DEFAULT_MAX_PROOF_SLOTS;
     use reth_storage_api::{StateProviderBox, StateProviderFactory};
     use reth_tasks::{
         pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -114,6 +116,84 @@ mod tests {
         let address = Address::random();
         let account = eth_api.get_account(address, Default::default()).await.unwrap();
         assert!(account.is_none());
+    }
+
+    #[cfg(feature = "account-ext")]
+    #[tokio::test]
+    async fn test_get_account_extension() {
+        let address = Address::random();
+        let extension = reth_primitives_traits::AccountExtension::copy_from_slice(&[0x01]);
+        let eth_api = mock_eth_api(AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::ZERO).with_extension(extension.clone()),
+        )]));
+        eth_api.provider().add_block(B256::ZERO, Block::default());
+
+        // An account whose only non-default field is its extension still exists.
+        let info = eth_api.get_account_info(address, Default::default()).await.unwrap();
+        assert!(!info.is_empty());
+        assert_eq!(info.extension, extension);
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["extension"], "0x01");
+        assert_eq!(serde_json::from_value::<alloy_rpc_types_eth::AccountInfo>(json).unwrap(), info);
+
+        let account = eth_api.get_account(address, Default::default()).await.unwrap().unwrap();
+        assert_eq!(account.extension, extension);
+
+        let missing =
+            eth_api.get_account_info(Address::random(), Default::default()).await.unwrap();
+        assert!(missing.is_empty());
+        assert!(serde_json::to_value(missing).unwrap().get("extension").is_none());
+    }
+
+    #[test]
+    fn test_get_proof_key_cap() {
+        let eth_api = noop_eth_api();
+        let address = Address::random();
+        let keys = |len| vec![JsonStorageKey::from(B256::ZERO); len];
+
+        assert!(eth_api.get_proof(address, keys(DEFAULT_MAX_PROOF_SLOTS), None).is_ok());
+
+        let Err(err) = eth_api.get_proof(address, keys(DEFAULT_MAX_PROOF_SLOTS + 1), None) else {
+            panic!("expected over-limit request to be rejected");
+        };
+        assert_eq!(err.to_string(), "storage key count 1025 exceeds limit 1024");
+    }
+
+    #[test]
+    fn test_get_multi_proof_cap() {
+        let eth_api = noop_eth_api();
+        let address = Address::random();
+
+        // Exactly at the limit, on both axes.
+        let targets = vec![(address, vec![B256::ZERO; DEFAULT_MAX_PROOF_SLOTS])];
+        assert!(eth_api.get_multi_proof(targets, None).is_ok());
+        let targets = vec![(address, Vec::new()); DEFAULT_MAX_PROOF_SLOTS];
+        assert!(eth_api.get_multi_proof(targets, None).is_ok());
+
+        // Too many slots in a single target.
+        let targets = vec![(address, vec![B256::ZERO; DEFAULT_MAX_PROOF_SLOTS + 1])];
+        let Err(err) = eth_api.get_multi_proof(targets, None) else {
+            panic!("expected over-limit request to be rejected");
+        };
+        assert_eq!(err.to_string(), "total slot count 1025 exceeds limit 1024");
+
+        // Too many slots in total, spread across targets.
+        let targets = vec![
+            (address, vec![B256::ZERO; DEFAULT_MAX_PROOF_SLOTS]),
+            (Address::random(), vec![B256::ZERO]),
+        ];
+        let Err(err) = eth_api.get_multi_proof(targets, None) else {
+            panic!("expected over-limit request to be rejected");
+        };
+        assert_eq!(err.to_string(), "total slot count 1025 exceeds limit 1024");
+
+        // Too many targets without any slots.
+        let targets = vec![(address, Vec::new()); DEFAULT_MAX_PROOF_SLOTS + 1];
+        let Err(err) = eth_api.get_multi_proof(targets, None) else {
+            panic!("expected over-limit request to be rejected");
+        };
+        assert_eq!(err.to_string(), "target count 1025 exceeds limit 1024");
     }
 
     #[test]

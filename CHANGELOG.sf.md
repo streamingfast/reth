@@ -7,6 +7,32 @@ This changelog covers Firehose-specific changes only. For upstream reth changes,
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## op-reth-v2.11.0-fh3.1
+
+### Changed
+
+- Merged ethereum-optimism/reth `op-v2.8.1-0` (reth v2.8.1 plus OP commits), the reth pin of
+  op-reth v2.11.0. The previous pin was `op-v2.7.0-2` (reth v2.7.0). alloy-evm stays at 0.39 on
+  `streamingfast/evm` `v0.39.0-sf` and `firehose-tracer` on 5.5.1.
+- The Firehose engine path never commits prewarmed transaction results (`--engine.prewarm-reuse`,
+  new in reth v2.8): every transaction of a traced block is executed through the tracer.
+- The `reth` binary launches with upstream's selectable backfill (staged pipeline, or snap sync
+  with `--snap.v2`). Snap sync downloads state without executing blocks, so it produces no
+  Firehose blocks for the range it skips.
+- Carries the staged-sync finality fix of `op-reth-v2.9.0-fh3.1-1`
+  ([streamingfast/reth#112](https://github.com/streamingfast/reth/pull/112)): the Execution stage
+  advertises the node's real finalized head instead of marking every replayed block as final.
+
+## op-reth-v2.10.0-fh3.1
+
+### Changed
+
+- Merged ethereum-optimism/reth `op-v2.7.0-2`, the reth pin of op-reth v2.10.0. The previous pin
+  was `op-v2.7.0-0`. It adds RPC work limits (`eth_getProof` and `eth_getMultiProof` key caps,
+  bounded `eth_callMany`, `trace_callMany`, `debug_traceCallMany` and `eth_callBundle`), the
+  `--txpool.enforce-tracked-nonce` flag, and execution cache and static file fixes. No Firehose
+  code changed.
+
 ## op-reth-v2.9.0-fh3.1-1
 
 ### Fixed
