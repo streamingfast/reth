@@ -46,6 +46,24 @@ where
     <<P::Block as reth_primitives_traits::Block>::Body as reth_primitives_traits::BlockBody>::OmmerHeader:
         BlockHeader + alloy_primitives::Sealable,
 {
+    emit_genesis_block_on_empty_chain_with_adjust(provider, genesis, |_, _| {})
+}
+
+/// Like [`emit_genesis_block_on_empty_chain`], letting chain embedders patch the genesis
+/// [`firehose_tracer::types::BlockData`] (e.g. Morph's `morph_next_l1_msg_index`) before it is
+/// emitted.
+pub fn emit_genesis_block_on_empty_chain_with_adjust<P, F>(
+    provider: &P,
+    genesis: &alloy_genesis::Genesis,
+    adjust: F,
+) -> eyre::Result<()>
+where
+    P: BlockReader,
+    <P::Block as reth_primitives_traits::Block>::Header: BlockHeader + alloy_primitives::Sealable,
+    <<P::Block as reth_primitives_traits::Block>::Body as reth_primitives_traits::BlockBody>::OmmerHeader:
+        BlockHeader + alloy_primitives::Sealable,
+    F: FnOnce(&reth_primitives_traits::SealedBlock<P::Block>, &mut firehose_tracer::types::BlockData),
+{
     use reth_primitives_traits::Block as _;
 
     // OP-stack chains may place their genesis at a non-zero height (e.g. OP mainnet's
@@ -60,9 +78,12 @@ where
         .ok_or_else(|| eyre::eyre!("genesis block {genesis_number} not found in database"))?
         .seal_slow();
 
+    let mut block_data = mapper::to_block_data(&genesis_block);
+    adjust(&genesis_block, &mut block_data);
+
     crate::tracer().on_genesis_block(
         firehose_tracer::types::BlockEvent {
-            block: mapper::to_block_data(&genesis_block),
+            block: block_data,
             // Genesis is finalized by definition.
             finalized: Some(firehose_tracer::types::FinalizedBlockRef {
                 number: genesis_number,
