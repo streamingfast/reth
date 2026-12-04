@@ -75,6 +75,18 @@ where
     /// Emit chain-specific post-tx balance changes. `gas_used` is the post-refund gas
     /// charged to the sender; `base_fee` is the block's EIP-1559 base fee (0 pre-London).
     fn emit_post_tx_extras(&self, evm: &mut E, gas_used: u64, base_fee: u64);
+
+    /// Part of the sender's refund that is not priced per unused gas, in wei. Called after the
+    /// transaction executed and before its post-tx balance changes are emitted; the amount joins
+    /// the sender's single `GasRefund` balance change, so the traced balance matches the state.
+    ///
+    /// OP Stack: the operator fee of the unused gas (`operator_fee_charge(gas_limit) -
+    /// operator_fee_charge(gas_used)`), which the handler refunds on top of the unused gas.
+    /// `gas_limit` and `gas_used` are the transaction's gas limit and its canonical gas used.
+    #[inline]
+    fn extra_sender_refund(&self, _evm: &mut E, _gas_limit: u64, _gas_used: u64) -> U256 {
+        U256::ZERO
+    }
 }
 
 /// No-op [`PostTxExtras`] used on Ethereum mainnet (and any chain whose fee distribution is
@@ -119,6 +131,16 @@ where
         tx_event: &mut firehose_tracer::types::TxEvent,
         sender: Address,
     );
+
+    /// Whether the transaction is applied without running the EVM (OP Stack post-exec `0x7D`
+    /// transaction). Such a transaction leaves the EVM context holding the previous transaction,
+    /// so the wrapper emits no post-tx balance changes or chain extras for it, and records a
+    /// zero-gas root call: the tracer completes a call-less transaction without its receipt, which
+    /// would leave the status unknown.
+    #[inline]
+    fn is_non_evm_tx(&self, _tx_event: &firehose_tracer::types::TxEvent) -> bool {
+        false
+    }
 }
 
 /// No-op [`PreTxAdjust`] used on Ethereum mainnet (and any chain whose envelope already carries
@@ -342,6 +364,11 @@ where
         // final, chain-consistent event.
         self.adjust.adjust_tx_event(self.inner.evm_mut(), &mut tx_event, sender);
 
+        let non_evm_call = self
+            .adjust
+            .is_non_evm_tx(&tx_event)
+            .then(|| (tx_event.from, tx_event.to.unwrap_or_default(), tx_event.input.clone()));
+
         self.inner.evm_mut().inspector_mut().tracer_mut().on_tx_start(tx_event, None);
 
         // NOTE on `execute_transaction_with_commit_condition`: alloy-evm's `BlockExecutor` gives
@@ -370,6 +397,23 @@ where
         // what that means in practice.
         let result = self.inner.execute_transaction_without_commit((tx_env, recovered))?;
 
+        // A transaction applied without the EVM has no frames, so open and close its root call
+        // here. Nothing else runs for it: there is no gas to settle and the EVM context still
+        // holds the previous transaction.
+        if let Some((from, to, input)) = &non_evm_call {
+            let tracer = self.inner.evm_mut().inspector_mut().tracer_mut();
+            tracer.on_call_enter(
+                0,
+                firehose_tracer::types::Opcode::Call as u8,
+                *from,
+                *to,
+                input,
+                0,
+                U256::ZERO,
+            );
+            tracer.on_call_exit(0, &[], 0, None, false);
+        }
+
         let gas_used = result.result().result.tx_gas_used();
         // Committed log count: logs that survived after revert rollback; used to advance
         // the block-wide log counter inside `process_post_tx_balance_changes`.
@@ -384,7 +428,12 @@ where
         // Post-tx balance changes (gas refund to sender, priority fee to coinbase). The DB at
         // this point reflects state up to but not including this transaction's commit, so
         // db.basic(addr) reads the pre-tx balance.
-        {
+        let extra_sender_refund = if non_evm_call.is_some() {
+            U256::ZERO
+        } else {
+            self.extras.extra_sender_refund(self.inner.evm_mut(), gas_limit, gas_used)
+        };
+        if non_evm_call.is_none() {
             let (evm_db, inspector, _) = self.inner.evm_mut().components_mut();
             let mut get_pre = |addr: Address| -> U256 {
                 evm_db.basic(addr).ok().flatten().map(|i| i.balance).unwrap_or(U256::ZERO)
@@ -397,6 +446,7 @@ where
                 effective_gas_price,
                 base_fee,
                 committed_log_count,
+                extra_sender_refund,
                 &mut get_pre,
             );
         }
@@ -404,7 +454,9 @@ where
         // Chain-specific post-tx balance emissions (e.g. OP Stack fee vault credits). Runs after
         // the generic gas-refund / coinbase-tip emissions so ordinal ordering matches the handler
         // order: mainnet `reward_beneficiary` (coinbase) → OP `balance_incr` (fee vaults).
-        self.extras.emit_post_tx_extras(self.inner.evm_mut(), gas_used, base_fee);
+        if non_evm_call.is_none() {
+            self.extras.emit_post_tx_extras(self.inner.evm_mut(), gas_used, base_fee);
+        }
 
         if !f(&result).should_commit() {
             // Preserve the invariant that every on_tx_start is paired with on_tx_end.
