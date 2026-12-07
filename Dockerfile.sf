@@ -22,7 +22,7 @@
 # Declared before the first FROM so it is usable in the runtime stage's FROM.
 ARG FIREHOSE_ETHEREUM="latest"
 
-FROM lukemathwalker/cargo-chef:latest-rust-1.96-trixie AS chef
+FROM lukemathwalker/cargo-chef:latest-rust-1.100-trixie AS chef
 WORKDIR /app
 
 LABEL org.opencontainers.image.source=https://github.com/streamingfast/reth
@@ -31,7 +31,7 @@ LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 # Install system dependencies. LLVM is required by `evm2-jit` (via `llvm-sys`).
 COPY .github/scripts/install_llvm_ubuntu.sh /tmp/install_llvm.sh
 RUN /tmp/install_llvm.sh && rm /tmp/install_llvm.sh && \
-    apt-get install -y --no-install-recommends libclang-dev m4 pkg-config
+    apt-get install -y --no-install-recommends cmake libclang-dev m4 pkg-config
 RUN cargo install cargo-auditable
 
 # Builds a cargo-chef plan
@@ -59,6 +59,9 @@ ENV FEATURES=$FEATURES
 # image label on the runtime stage below. `reth` derives its own `--version`
 # string from git metadata at compile time, so this is informational only.
 ARG VERSION="dev"
+
+# Stamp the real build time into the binary's version
+ENV VERGEN_IDEMPOTENT=0
 
 # Builds dependencies
 RUN cargo chef cook --profile $BUILD_PROFILE --features "$FEATURES" --recipe-path recipe.json
