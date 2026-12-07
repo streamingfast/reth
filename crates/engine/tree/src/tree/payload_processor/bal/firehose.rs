@@ -23,8 +23,12 @@ use alloy_consensus::Transaction;
 use alloy_eip7928::{bal::DecodedBal, BlockAccessIndex, BlockAccessList};
 use alloy_eips::eip4895::Withdrawals;
 use alloy_primitives::Address;
-use crossbeam_channel::{Receiver, Sender};
 use evm2::{evm::Bal as EvmBal, AnyError};
+use reth_concurrency::sync::{
+    channel,
+    channel::{select_biased, Receiver, Sender},
+    rayon::Scope,
+};
 use reth_engine_primitives::BlockAccessListDecodeError;
 use reth_evm::{
     BlockExecutionOutput, BlockExecutor, BlockExecutorFactory, BlockExecutorFor, ConfigureEvm,
@@ -99,7 +103,7 @@ where
 
 #[expect(clippy::too_many_arguments, clippy::type_complexity)]
 fn execute_and_trace_block_inner<'scope, Evm, Tx, Err, DB, MakeDb, G>(
-    scope: &rayon::Scope<'scope>,
+    scope: &Scope<'scope>,
     evm_config: &'scope Evm,
     make_db: &'scope MakeDb,
     input_bal: Arc<DecodedBal>,
@@ -132,7 +136,7 @@ where
         .map_err(BlockAccessListDecodeError::new)?,
     );
     let fees = BlockFees::new(&evm_env);
-    let (result_tx, result_rx) = crossbeam_channel::unbounded();
+    let (result_tx, result_rx) = channel::unbounded();
     let (abort_guard, abort_rx) = AbortGuard::new();
 
     for _ in 0..worker_count {
@@ -213,7 +217,7 @@ where
 /// own state.
 #[expect(clippy::too_many_arguments)]
 fn spawn_traced_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
-    scope: &rayon::Scope<'scope>,
+    scope: &Scope<'scope>,
     tx_rx: Receiver<(usize, Result<Tx, Err>)>,
     abort_rx: Receiver<()>,
     result_tx: Sender<Result<BalWorkerOutput<TracedResult<'scope, Evm>>, BalWorkerError>>,
@@ -253,7 +257,7 @@ fn spawn_traced_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
                 executor.set_block_access_list(Arc::clone(&received_bal));
 
                 loop {
-                    let (tx_index, tx) = crossbeam_channel::select_biased! {
+                    let (tx_index, tx) = select_biased! {
                         recv(abort_rx) -> _ => break 'worker,
                         recv(tx_rx) -> msg => match msg {
                             Ok(ix_tx) => ix_tx,
@@ -506,12 +510,12 @@ mod tests {
     ) -> Result<FirehoseBlock, (BalExecutionError, Vec<u8>)> {
         let (mut tracer, buffer) = block_tracer(block.sealed_block());
         let txs = block.transactions_recovered().map(|tx| tx.cloned()).collect::<Vec<_>>();
-        let (tx_sender, tx_receiver) = crossbeam_channel::unbounded();
+        let (tx_sender, tx_receiver) = channel::unbounded();
         for (index, tx) in txs.iter().cloned().enumerate() {
             tx_sender.send((index, Ok::<_, Infallible>(tx))).unwrap();
         }
         drop(tx_sender);
-        let (receipt_tx, _receipt_rx) = crossbeam_channel::unbounded();
+        let (receipt_tx, _receipt_rx) = channel::unbounded();
         let alloy_bal: AlloyBal = received_bal.into();
         let raw = alloy_rlp::encode(&alloy_bal).into();
         let input_bal = Arc::new(DecodedBal::new(alloy_bal, raw));

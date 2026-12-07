@@ -23,6 +23,7 @@ use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use evm2::evm::{CacheDB, EmptyDB};
 use reth_chainspec::{ChainSpecBuilder, MAINNET};
+use reth_concurrency::sync::channel;
 use reth_engine_tree::tree::payload_processor::bal;
 use reth_ethereum_primitives::{Block, BlockBody, EthPrimitives, Transaction, TransactionSigned};
 use reth_evm::{
@@ -239,8 +240,8 @@ fn decoded_bal(bal: &BlockAccessList) -> Arc<alloy_eip7928::bal::DecodedBal> {
 
 fn tx_stream(
     block: &RecoveredBlock<Block>,
-) -> crossbeam_channel::Receiver<(usize, Result<Recovered<TransactionSigned>, Infallible>)> {
-    let (tx, rx) = crossbeam_channel::unbounded();
+) -> channel::Receiver<(usize, Result<Recovered<TransactionSigned>, Infallible>)> {
+    let (tx, rx) = channel::unbounded();
     for (index, transaction) in block.transactions_recovered().enumerate() {
         tx.send((index, Ok(transaction.cloned()))).unwrap();
     }
@@ -249,7 +250,7 @@ fn tx_stream(
 
 fn parallel_untraced(fixture: &Fixture, runtime: &Runtime, db: CacheDB<EmptyDB>) -> u64 {
     let block = &fixture.block;
-    let (receipt_tx, _receipt_rx) = crossbeam_channel::unbounded();
+    let (receipt_tx, _receipt_rx) = channel::unbounded();
     let make_db = |_| Ok(db.clone());
     let (output, _, _, _) = bal::execute_block(
         runtime,
@@ -269,7 +270,7 @@ fn parallel_untraced(fixture: &Fixture, runtime: &Runtime, db: CacheDB<EmptyDB>)
 fn parallel_traced(fixture: &Fixture, runtime: &Runtime, db: CacheDB<EmptyDB>) -> u64 {
     let block = &fixture.block;
     let tracer = block_tracer(block.sealed_block());
-    let (receipt_tx, _receipt_rx) = crossbeam_channel::unbounded();
+    let (receipt_tx, _receipt_rx) = channel::unbounded();
     let make_db = |_| Ok(db.clone());
     let (output, _, _, _) = bal::firehose::execute_and_trace_block(
         runtime,
