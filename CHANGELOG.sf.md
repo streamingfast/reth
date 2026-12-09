@@ -7,6 +7,22 @@ This changelog covers Firehose-specific changes only. For upstream changes, see 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## bnb-v1.0.0-fh3.1
+
+Merged bnb-chain/reth `v1.0.0` (`9956dbbd`), the reth release that bnb-chain/reth-bsc `v1.0.0`
+depends on. It moves the base from reth 2.2.0 to reth 2.8.0, with revm 43 and alloy-evm 0.39.
+
+### Changed
+
+- The live engine path follows the reth 2.8 block validation flow. While the Firehose tracer is
+  active, blocks carrying a block access list run sequentially instead of on the parallel BAL path,
+  and prewarmed transaction results are never committed in place of execution, so the tracer sees
+  every transaction in block order. Receipts that BSC appends in `finish()` are still streamed to
+  the receipt-root task.
+- The `alloy-evm` patch moves to `streamingfast/evm` `v0.39.0-sf`, pinned by commit.
+- Code change events now carry the previous code and code hash that revm 43 records, instead of
+  always reporting empty code as the previous value.
+
 ## bnb-v0.1.4-fh3.1-1
 
 ### Fixed
