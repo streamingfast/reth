@@ -1827,6 +1827,9 @@ where
             // we already marked this block as invalid
             return
         }
+        // Firehose: the hook may re-execute the block on this thread while its block tracer is
+        // still active; the re-execution must not reach the tracer.
+        let _fh_suspend = reth_firehose::suspend_tracing();
         self.invalid_block_hook.on_invalid_block(parent_header, block, output, trie_updates);
     }
 

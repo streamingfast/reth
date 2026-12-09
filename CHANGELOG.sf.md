@@ -25,6 +25,12 @@ depends on. It moves the base from reth 2.2.0 to reth 2.8.0, with revm 43 and al
 - System calls (EIP-2935 parent block hash, EIP-4788 beacon root) report the gas limit revm now
   gives them, 31,566,720 instead of 30,000,000, in their Firehose call's `gas_limit`.
 
+### Fixed
+
+- Keep the invalid-block hook from reaching the Firehose tracer when it re-executes a rejected
+  block on the engine thread. BSC system transactions replayed by the hook pushed events into the
+  block tracer that was still active for the rejected block.
+
 ## bnb-v0.1.4-fh3.1-1
 
 ### Fixed
