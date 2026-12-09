@@ -22,6 +22,8 @@ depends on. It moves the base from reth 2.2.0 to reth 2.8.0, with revm 43 and al
 - The `alloy-evm` patch moves to `streamingfast/evm` `v0.39.0-sf`, pinned by commit.
 - Code change events now carry the previous code and code hash that revm 43 records, instead of
   always reporting empty code as the previous value.
+- System calls (EIP-2935 parent block hash, EIP-4788 beacon root) report the gas limit revm now
+  gives them, 31,566,720 instead of 30,000,000, in their Firehose call's `gas_limit`.
 
 ## bnb-v0.1.4-fh3.1-1
 
