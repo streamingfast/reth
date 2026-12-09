@@ -128,11 +128,15 @@ fn run(wrapped: bool, txs: &[DriveTx]) -> pb::sf::ethereum::r#type::v2::Block {
     }
 }
 
+type BalanceChange = (Vec<u8>, Vec<u8>, Vec<u8>, i32);
+
+type NonceChange = (Vec<u8>, u64, u64);
+
 /// The balance and nonce changes of `trx`, all calls together, in ordinal order, as
 /// `(address, old, new, reason)` and `(address, old, new)`.
 fn state_changes(
     trx: &pb::sf::ethereum::r#type::v2::TransactionTrace,
-) -> (Vec<(Vec<u8>, Vec<u8>, Vec<u8>, i32)>, Vec<(Vec<u8>, u64, u64)>) {
+) -> (Vec<BalanceChange>, Vec<NonceChange>) {
     let mut balances: Vec<_> = trx
         .calls
         .iter()

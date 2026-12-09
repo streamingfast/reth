@@ -64,6 +64,10 @@ use reth_primitives_traits::{
 };
 use reth_trie_common::bundle_state::BundleState;
 
+/// Chain-specific changes [`PostTxExtras::capture_receipt_extras`] applies to a transaction's
+/// [`ReceiptData`] before the tracer ends the transaction.
+pub type ReceiptAdjust = Box<dyn FnOnce(&mut ReceiptData) + Send>;
+
 /// Chain-specific hook that emits additional post-tx balance changes after the generic
 /// gas-refund-to-sender and priority-tip-to-coinbase emissions done by the inspector.
 ///
@@ -132,12 +136,11 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     /// `MorphTrxOutput`) to adjust the [`ReceiptData`] with before `on_tx_end` / `on_tx_end_detached`.
     ///
     /// Returns `None` when the transaction carries no chain-specific receipt extras.
-    #[expect(clippy::type_complexity)]
     fn capture_receipt_extras(
         &self,
         _tx_type: TxType,
         _tx_result: &evm2::TxResult<E::EvmTypes>,
-    ) -> Option<Box<dyn FnOnce(&mut ReceiptData) + Send>> {
+    ) -> Option<ReceiptAdjust> {
         None
     }
 
@@ -425,7 +428,7 @@ struct ExecutedTransaction<R> {
     result: R,
     gas_used: u64,
     blob_gas_used: u64,
-    adjust_receipt: Option<Box<dyn FnOnce(&mut ReceiptData) + Send>>,
+    adjust_receipt: Option<ReceiptAdjust>,
 }
 
 impl<Inner, G, Extras, Adjust> Debug for FirehoseWrappedExecutor<Inner, G, Extras, Adjust>
