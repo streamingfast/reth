@@ -240,9 +240,12 @@ pub trait PreTxAdjust<E: reth_evm::Evm> {
 
     /// Installs `inspector` onto `evm`.
     ///
-    /// Chains whose `E::set_inspector` wraps the inspector in an RPC-oriented filter (for example
+    /// The default calls `evm.set_inspector`, which is right whenever it installs the inspector
+    /// as is. Chains whose `E::set_inspector` wraps it in an RPC-oriented filter (for example
     /// Morph's `FeeFrameFilter`, which hides ERC-20 token-fee frames from `debug_trace*`) override
-    /// this to install a chain-aware inspector wrapper directly on the inner EVM.
+    /// this to install an inspector on the inner EVM directly. That lets the Firehose live tracer
+    /// see every frame the EVM runs, the filtered ones included, so the block carries the same
+    /// calls the chain executed instead of what RPC tracing shows.
     fn install_inspector<G: DerefMut<Target = firehose_tracer::Tracer> + 'static>(
         &self,
         evm: &mut E,
