@@ -350,7 +350,7 @@ impl<'a> FirehoseInspector<'a> {
                     let old_nonce = new_nonce.saturating_sub(1);
                     self.tracer.on_nonce_change(address, old_nonce, new_nonce);
                 }
-                JournalEntry::CodeChange { address }
+                JournalEntry::CodeChange { address, had_code_hash, had_code }
                     if !self.recorded_code_changes.contains(&address) =>
                 {
                     let account = context.journal().evm_state().get(&address);
@@ -362,13 +362,13 @@ impl<'a> FirehoseInspector<'a> {
                             .as_ref()
                             .map(|b| b.original_bytes())
                             .unwrap_or_default();
-                        // CodeChange is always from empty code to new code (revert restores to
-                        // KECCAK_EMPTY)
+                        let old_code =
+                            had_code.as_ref().map(|b| b.original_bytes()).unwrap_or_default();
                         self.tracer.on_code_change(
                             address,
-                            KECCAK_EMPTY,
+                            had_code_hash,
                             new_hash,
-                            &[],
+                            old_code.as_ref(),
                             new_code.as_ref(),
                         );
                     }
@@ -680,7 +680,7 @@ impl<'a> FirehoseInspector<'a> {
 
         self.tracer.on_balance_change(
             caller,
-            account.original_info.balance,
+            account.original_info().balance,
             account.info.balance,
             reason,
         );
@@ -692,7 +692,7 @@ impl<'a> FirehoseInspector<'a> {
         // and `process_eip7702_auth_list` (called below) emits those bumps
         // separately. Letting the live nonce through here would double-count.
         if let Some((old, new)) =
-            deduct_caller_nonce_emission(account.original_info.nonce, account.info.nonce)
+            deduct_caller_nonce_emission(account.original_info().nonce, account.info.nonce)
         {
             self.tracer.on_nonce_change(caller, old, new);
         }
@@ -893,8 +893,8 @@ impl<'a> FirehoseInspector<'a> {
                 let (mut nonce, code_hash, code_loaded) = if let Some(acc) =
                     context.journal().evm_state().get(&authority)
                 {
-                    let code = acc.original_info.code.as_ref().map(|b| b.original_bytes().to_vec());
-                    (acc.original_info.nonce, acc.original_info.code_hash, code)
+                    let code = acc.original_info().code.as_ref().map(|b| b.original_bytes().to_vec());
+                    (acc.original_info().nonce, acc.original_info().code_hash, code)
                 } else {
                     (0, KECCAK_EMPTY, Some(Vec::new()))
                 };
@@ -1979,7 +1979,7 @@ where
                     "  [{i}] StorageChanged addr={address} key={key} had={had_value}"
                 );
             }
-            JournalEntry::CodeChange { address } => {
+            JournalEntry::CodeChange { address, .. } => {
                 firehose_tracer::firehose_debug!("  [{i}] CodeChange addr={address}");
             }
             // Skip warm/cold tracking and transient storage — not relevant for Firehose
@@ -2667,6 +2667,7 @@ mod tests {
                 value: CallValue::Transfer(U256::ZERO),
                 scheme: CallScheme::Call,
                 is_static: false,
+                charged_new_account_state_gas: false,
             };
 
             // Enter the precompile frame through the production hook.
@@ -2693,6 +2694,7 @@ mod tests {
                 memory_offset: 0..0,
                 was_precompile_called: true,
                 precompile_call_logs: Vec::new(),
+                charged_new_account_state_gas: false,
             };
             insp.call_end(&mut ctx, &inputs, &mut outcome);
 
@@ -2781,6 +2783,7 @@ mod tests {
                 value: CallValue::Transfer(value),
                 scheme: CallScheme::Call,
                 is_static: false,
+                charged_new_account_state_gas: false,
             };
 
             // Enter the precompile frame through the production hook (records the pending
@@ -2803,6 +2806,7 @@ mod tests {
                 memory_offset: 0..0,
                 was_precompile_called: true,
                 precompile_call_logs: Vec::new(),
+                charged_new_account_state_gas: false,
             };
             insp.call_end(&mut ctx, &inputs, &mut outcome);
 
@@ -2901,6 +2905,7 @@ mod tests {
                 value: CallValue::Transfer(U256::ZERO),
                 scheme: CallScheme::Call,
                 is_static: false,
+                charged_new_account_state_gas: false,
             };
 
             // Enter the precompile frame through the production hook.
@@ -2941,6 +2946,7 @@ mod tests {
                 memory_offset: 0..0,
                 was_precompile_called: true,
                 precompile_call_logs: Vec::new(),
+                charged_new_account_state_gas: false,
             };
             insp.call_end(&mut ctx, &inputs, &mut outcome);
 
@@ -3076,6 +3082,7 @@ mod tests {
                 value: CallValue::Transfer(U256::ZERO),
                 scheme: CallScheme::Call,
                 is_static: false,
+                charged_new_account_state_gas: false,
             };
             let _ = insp.call(&mut ctx, &mut inputs);
 
@@ -3122,6 +3129,7 @@ mod tests {
                 memory_offset: 0..0,
                 was_precompile_called: true,
                 precompile_call_logs: Vec::new(),
+                charged_new_account_state_gas: false,
             };
             insp.call_end(&mut ctx, &inputs, &mut outcome);
 

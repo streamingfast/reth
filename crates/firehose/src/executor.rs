@@ -33,6 +33,7 @@ use crate::{
     mapper::SignatureFields,
 };
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction, TxReceipt};
+use alloy_eip7928::BlockAccessList;
 use alloy_eips::eip4895::Withdrawals;
 use alloy_evm::{
     block::{BlockExecutor, CommitChanges, ExecutableTx, GasOutput},
@@ -443,10 +444,6 @@ where
     fn receipts(&self) -> &[Self::Receipt] {
         self.inner.receipts()
     }
-
-    fn set_state_hook(&mut self, hook: Option<Box<dyn OnStateHook>>) {
-        self.inner.set_state_hook(hook)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -672,10 +669,14 @@ where
             .strategy_factory
             .executor_for_block(&mut self.db, block)
             .map_err(BlockExecutionError::other)?;
-        executor.set_state_hook(Some(Box::new(state_hook) as Box<dyn OnStateHook + 'static>));
-        let result = executor.execute_block(block.transactions_recovered())?;
+        executor
+            .evm_mut()
+            .db_mut()
+            .set_state_hook(Some(Box::new(state_hook) as Box<dyn OnStateHook + 'static>));
+        let result = executor.execute_block(block.transactions_recovered());
+        self.db.set_state_hook(None);
         self.db.merge_transitions(BundleRetention::Reverts);
-        Ok(result)
+        result
     }
 
     fn into_state(mut self) -> State<DB> {
@@ -690,6 +691,10 @@ where
 
     fn size_hint(&self) -> usize {
         self.db.bundle_state.size_hint()
+    }
+
+    fn take_bal(&mut self) -> Option<BlockAccessList> {
+        self.db.take_built_alloy_bal()
     }
 }
 
