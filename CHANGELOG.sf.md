@@ -33,6 +33,12 @@ depends on. It moves the base from reth 2.2.0 to reth 2.8.0, with revm 43 and al
   block on the engine thread. BSC system transactions replayed by the hook pushed events into the
   block tracer that was still active for the rejected block.
 
+### Fixed
+
+- Keep the invalid-block hook from reaching the Firehose tracer when it re-executes a rejected
+  block on the engine thread. BSC system transactions replayed by the hook pushed events into the
+  block tracer that was still active for the rejected block.
+
 ## bnb-v0.1.4-fh3.1-1
 
 ### Fixed
