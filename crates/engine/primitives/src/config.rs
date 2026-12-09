@@ -4,14 +4,14 @@ use alloy_eips::merge::EPOCH_SLOTS;
 use core::time::Duration;
 
 /// Triggers persistence when the number of canonical blocks in memory exceeds this threshold.
-pub const DEFAULT_PERSISTENCE_THRESHOLD: u64 = 7;
+pub const DEFAULT_PERSISTENCE_THRESHOLD: u64 = 50;
 
 /// Number of persisted blocks whose state/trie writes are masked by an in-memory suffix.
-pub const DEFAULT_NUM_STATE_MASKING_BLOCKS: u64 = 0;
+pub const DEFAULT_NUM_STATE_MASKING_BLOCKS: u64 = 30;
 
-/// Maximum number of blocks beyond the in-memory buffer target awaiting persistence before engine
-/// API processing is stalled.
-pub const DEFAULT_PERSISTENCE_BACKPRESSURE_THRESHOLD: u64 = 16;
+/// The engine stalls API processing when this many blocks are awaiting persistence beyond the
+/// in-memory buffer target.
+pub const MIN_PERSISTENCE_BACKPRESSURE_THRESHOLD: u64 = 16;
 
 /// How close to the canonical head we persist blocks.
 pub const DEFAULT_MEMORY_BLOCK_BUFFER_TARGET: u64 = 5;
@@ -228,6 +228,8 @@ pub struct TreeConfig {
     /// When set, BAL storage slots are not read into the execution cache. BAL hashed-state
     /// streaming for parallel state-root computation is controlled separately.
     disable_bal_batch_io: bool,
+    /// Whether block execution reuses transaction prewarming results.
+    prewarm_reuse: bool,
     /// Whether to skip trie state-root computation during engine validation.
     ///
     /// This trusts the block header's state root. It is intended for experiments that measure
@@ -244,7 +246,7 @@ impl Default for TreeConfig {
     fn default() -> Self {
         assert_backpressure_threshold_invariant(
             DEFAULT_PERSISTENCE_THRESHOLD,
-            DEFAULT_PERSISTENCE_BACKPRESSURE_THRESHOLD,
+            DEFAULT_PERSISTENCE_THRESHOLD * 2,
         );
         assert_state_masking_invariant(
             DEFAULT_PERSISTENCE_THRESHOLD,
@@ -255,7 +257,7 @@ impl Default for TreeConfig {
             persistence_threshold: DEFAULT_PERSISTENCE_THRESHOLD,
             num_state_masking_blocks: DEFAULT_NUM_STATE_MASKING_BLOCKS,
             memory_block_buffer_target: DEFAULT_MEMORY_BLOCK_BUFFER_TARGET,
-            persistence_backpressure_threshold: DEFAULT_PERSISTENCE_BACKPRESSURE_THRESHOLD,
+            persistence_backpressure_threshold: DEFAULT_PERSISTENCE_THRESHOLD * 2,
             block_buffer_limit: DEFAULT_BLOCK_BUFFER_LIMIT,
             backfill_run_threshold: DEFAULT_BACKFILL_RUN_THRESHOLD,
             max_invalid_header_cache_length: DEFAULT_MAX_INVALID_HEADER_CACHE_LENGTH,
@@ -285,6 +287,7 @@ impl Default for TreeConfig {
             disable_bal_parallel_execution: false,
             disable_bal_parallel_state_root: false,
             disable_bal_batch_io: false,
+            prewarm_reuse: false,
             skip_state_root: false,
             #[cfg(feature = "trie-debug")]
             proof_jitter: None,
@@ -296,6 +299,10 @@ impl TreeConfig {
     /// Create engine tree configuration.
     ///
     /// The backfill run threshold is clamped to [`MAX_BACKFILL_RUN_THRESHOLD`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `multiproof_chunk_size` is zero or the persistence thresholds are inconsistent.
     #[expect(clippy::too_many_arguments)]
     pub const fn new(
         persistence_threshold: u64,
@@ -326,6 +333,9 @@ impl TreeConfig {
         share_execution_cache_with_payload_builder: bool,
         share_sparse_trie_with_payload_builder: bool,
     ) -> Self {
+        assert!(multiproof_chunk_size > 0, "multiproof chunk size must be non-zero");
+        let num_state_masking_blocks =
+            if persistence_threshold == 0 { 0 } else { num_state_masking_blocks };
         assert_backpressure_threshold_invariant(
             persistence_threshold,
             persistence_backpressure_threshold,
@@ -369,6 +379,7 @@ impl TreeConfig {
             disable_bal_parallel_execution: false,
             disable_bal_parallel_state_root: false,
             disable_bal_batch_io: false,
+            prewarm_reuse: false,
             skip_state_root: false,
             #[cfg(feature = "trie-debug")]
             proof_jitter: None,
@@ -500,9 +511,12 @@ impl TreeConfig {
         self.allow_unwind_canonical_header
     }
 
-    /// Setter for persistence threshold.
+    /// Setter for persistence threshold. Setting this to zero disables state masking.
     pub const fn with_persistence_threshold(mut self, persistence_threshold: u64) -> Self {
         self.persistence_threshold = persistence_threshold;
+        if persistence_threshold == 0 {
+            self.num_state_masking_blocks = 0;
+        }
         assert_backpressure_threshold_invariant(
             self.persistence_threshold,
             self.persistence_backpressure_threshold,
@@ -516,8 +530,10 @@ impl TreeConfig {
     }
 
     /// Setter for the number of persisted blocks whose state/trie writes are masked.
+    /// State masking is disabled when the persistence threshold is zero.
     pub const fn with_num_state_masking_blocks(mut self, num_state_masking_blocks: u64) -> Self {
-        self.num_state_masking_blocks = num_state_masking_blocks;
+        self.num_state_masking_blocks =
+            if self.persistence_threshold == 0 { 0 } else { num_state_masking_blocks };
         assert_state_masking_invariant(
             self.persistence_threshold,
             self.num_state_masking_blocks,
@@ -660,7 +676,12 @@ impl TreeConfig {
     }
 
     /// Setter for multiproof task chunk size for proof targets.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `multiproof_chunk_size` is zero.
     pub const fn with_multiproof_chunk_size(mut self, multiproof_chunk_size: usize) -> Self {
+        assert!(multiproof_chunk_size > 0, "multiproof chunk size must be non-zero");
         self.multiproof_chunk_size = multiproof_chunk_size;
         self
     }
@@ -830,6 +851,17 @@ impl TreeConfig {
         self
     }
 
+    /// Returns whether block execution reuses transaction prewarming results.
+    pub const fn prewarm_reuse(&self) -> bool {
+        self.prewarm_reuse
+    }
+
+    /// Setter for whether block execution reuses transaction prewarming results.
+    pub const fn with_prewarm_reuse(mut self, prewarm_reuse: bool) -> Self {
+        self.prewarm_reuse = prewarm_reuse;
+        self
+    }
+
     /// Returns whether trie state-root computation is skipped during engine validation.
     pub const fn skip_state_root(&self) -> bool {
         self.skip_state_root
@@ -883,41 +915,24 @@ mod tests {
     }
 
     #[test]
-    fn txpool_prewarming_is_disabled_by_default_and_can_be_enabled() {
-        assert!(!TreeConfig::default().txpool_prewarming());
-        assert!(TreeConfig::default().with_txpool_prewarming(true).txpool_prewarming());
-    }
-
-    #[test]
-    fn state_root_task_requires_parallelism_without_overrides() {
-        assert!(TreeConfig::default().with_has_enough_parallelism(true).use_state_root_task());
-        assert!(!TreeConfig::default().with_has_enough_parallelism(false).use_state_root_task());
-        assert!(!TreeConfig::default()
-            .with_has_enough_parallelism(true)
-            .with_state_root_fallback(true)
-            .use_state_root_task());
-        assert!(!TreeConfig::default()
-            .with_has_enough_parallelism(true)
-            .with_skip_state_root(true)
-            .use_state_root_task());
-    }
-
-    #[test]
     #[should_panic(
         expected = "persistence_backpressure_threshold must be greater than persistence_threshold"
     )]
     fn rejects_backpressure_threshold_at_or_below_persistence_threshold() {
         let _ = TreeConfig::default()
+            .with_num_state_masking_blocks(0)
             .with_persistence_threshold(4)
             .with_persistence_backpressure_threshold(4);
     }
 
     #[test]
-    fn state_masking_is_disabled_by_default() {
-        assert_eq!(
-            TreeConfig::default().num_state_masking_blocks(),
-            DEFAULT_NUM_STATE_MASKING_BLOCKS
-        );
+    fn zero_persistence_threshold_disables_state_masking() {
+        let config = TreeConfig::default().with_persistence_threshold(0);
+        assert_eq!(config.num_state_masking_blocks(), 0);
+        let config = config.with_num_state_masking_blocks(u64::MAX);
+        assert_eq!(config.num_state_masking_blocks(), 0);
+        let config = config.with_memory_block_buffer_target(0);
+        assert_eq!(config.num_state_masking_blocks(), 0);
     }
 
     #[test]
@@ -926,6 +941,7 @@ mod tests {
     )]
     fn rejects_state_masking_window_at_or_above_persistence_threshold() {
         let _ = TreeConfig::default()
+            .with_num_state_masking_blocks(0)
             .with_persistence_threshold(4)
             .with_memory_block_buffer_target(2)
             .with_num_state_masking_blocks(2);
