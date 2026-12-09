@@ -734,7 +734,11 @@ where
                 match validated_block.get().as_ref() {
                     Ok(sealed) => {
                         let finalized = self.firehose_finalized_ref(sealed, &ctx);
-                        Some(reth_firehose::FirehoseBlockTracer::start::<N>(sealed, finalized))
+                        let mut block_data = reth_firehose::mapper::to_block_data(sealed);
+                        self.evm_config.adjust_block_data(sealed, &mut block_data);
+                        Some(reth_firehose::FirehoseBlockTracer::start_with_block_data(
+                            block_data, finalized,
+                        ))
                     }
                     Err(_) => None,
                 }

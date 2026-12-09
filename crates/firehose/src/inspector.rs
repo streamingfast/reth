@@ -224,6 +224,15 @@ struct InspectorState<G> {
     /// Whether the tracer was told that the active call executed an opcode. The tracer only
     /// records that once per call, so later opcodes of the call skip the hook.
     executed_code_reported: bool,
+
+    /// Whether the current transaction's root call is wrapped in a synthetic root call at depth
+    /// 0, which nests every EVM frame one level deeper. Latched from `pending_wrap_root` by
+    /// [`FirehoseInspector::start_transaction`] and cleared when the wrapper closes.
+    wrap_root: bool,
+
+    /// Whether the next transaction wraps its root call, see
+    /// [`FirehoseInspector::wrap_in_root_call`].
+    pending_wrap_root: bool,
 }
 
 impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
@@ -245,6 +254,8 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
                 log_block_index: 0,
                 root_frame_entered: false,
                 executed_code_reported: false,
+                wrap_root: false,
+                pending_wrap_root: false,
             })),
         }
     }
@@ -266,6 +277,18 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
         self.state.borrow_mut().root_balance_reason_override = Some(reason);
     }
 
+    /// Wraps the next transaction's root call in a synthetic root call at depth 0, so the EVM's
+    /// own frames nest beneath it at depth 1. The wrapper mirrors the root call: same kind,
+    /// caller, callee, input, gas limit and value, and it ends with the root call's output, gas
+    /// used and status. A transaction that runs no EVM frame still gets its wrapper, around the
+    /// frameless root call of [`Self::trace_frameless_root_call`].
+    ///
+    /// Call it before the transaction starts, e.g. from [`crate::PreTxAdjust::adjust_tx_event`].
+    /// It applies to the next transaction only, like [`Self::set_root_balance_reason`].
+    pub fn wrap_in_root_call(&self) {
+        self.state.borrow_mut().pending_wrap_root = true;
+    }
+
     /// Resets the per-transaction state that must not carry over from whatever ran before, a
     /// system call or a transaction that failed included, and sets the block-wide index of the
     /// transaction's first log. Call right before a transaction executes.
@@ -283,6 +306,7 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
         state.log_block_index = log_index_start;
         state.root_frame_entered = false;
         state.executed_code_reported = false;
+        state.wrap_root = std::mem::take(&mut state.pending_wrap_root);
     }
 
     /// Whether the current transaction opened its root frame, see
@@ -327,18 +351,32 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
             return false;
         }
 
+        let (call_type, target) = match tx.kind {
+            alloy_primitives::TxKind::Create => (Opcode::Create as u8, sender.create(tx.nonce)),
+            alloy_primitives::TxKind::Call(to) => (Opcode::Call as u8, to),
+        };
+        let wrap_root = state.wrap_root;
+        if wrap_root {
+            state.tracer.on_call_enter(
+                0,
+                call_type,
+                sender,
+                target,
+                &tx.input,
+                tx.root_gas_limit,
+                tx.value,
+            );
+        }
+
         let post_gas_buy_balance = pre_tx_balance.saturating_sub(gas_buy_cost);
         state.post_exec_balances.insert(sender, post_gas_buy_balance);
         let reason = state.root_balance_reason_override.take().unwrap_or(Reason::GasBuy);
         state.tracer.on_balance_change(sender, pre_tx_balance, post_gas_buy_balance, reason);
         state.tracer.on_nonce_change(sender, tx.nonce, tx.nonce + 1);
 
-        let (call_type, target) = match tx.kind {
-            alloy_primitives::TxKind::Create => (Opcode::Create as u8, sender.create(tx.nonce)),
-            alloy_primitives::TxKind::Call(to) => (Opcode::Call as u8, to),
-        };
+        let depth = i32::from(wrap_root);
         state.tracer.on_call_enter(
-            0,
+            depth,
             call_type,
             sender,
             target,
@@ -347,13 +385,12 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
             tx.value,
         );
         let err = failure_reason(InstrStop::OutOfGas, tx.kind.is_create());
-        state.tracer.on_call_exit(
-            0,
-            &[],
-            tx.root_gas_limit,
-            Some(&err as &dyn std::error::Error),
-            true,
-        );
+        let err = Some(&err as &dyn std::error::Error);
+        state.tracer.on_call_exit(depth, &[], tx.root_gas_limit, err, true);
+        if wrap_root {
+            state.tracer.on_call_exit(0, &[], tx.root_gas_limit, err, true);
+            state.wrap_root = false;
+        }
 
         true
     }
@@ -524,8 +561,12 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> InspectorState<G> {
         sender: Address,
         is_create: bool,
     ) {
-        let entries = host.state().journal().to_vec();
-        self.journal_processed_up_to = entries.len();
+        let len = host.state().journal().len();
+        if self.journal_processed_up_to > len {
+            self.journal_processed_up_to = len;
+        }
+        let entries = host.state().journal()[self.journal_processed_up_to..len].to_vec();
+        self.journal_processed_up_to = len;
         let changes = resolve_changes(host, &entries);
 
         let gas_buy = changes.iter().position(
@@ -541,7 +582,7 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> InspectorState<G> {
         }
         if let Some(Change::Nonce { address, old, .. }) = sender_nonce.map(|index| &changes[index])
         {
-            if is_create {
+            if is_create && !self.wrap_root {
                 self.deferred_creator_nonce = Some((*address, *old));
             } else {
                 self.tracer.on_nonce_change(*address, *old, *old + 1);
@@ -557,6 +598,8 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> InspectorState<G> {
     /// Snapshots, at root frame exit, the balances the post-transaction changes start from and the
     /// destroyed accounts to clean up.
     fn capture_root_exit<T: EvmTypes>(&mut self, host: &mut Evm<'_, T>, sender: Address) {
+        self.post_exec_balances.clear();
+        self.pending_selfdestruct_cleanups.clear();
         let mut addresses: Vec<Address> = host
             .state()
             .journal()
@@ -622,19 +665,9 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> InspectorState<G> {
         interp: &mut Interpreter<'_, '_, T>,
         message: &Message<T>,
     ) {
-        let host = interp.host();
-        let depth = frame_depth(host, message);
+        let evm_depth = frame_depth(interp.host(), message);
+        let trace_depth = evm_depth + i32::from(self.wrap_root);
         let is_create = matches!(message.kind, MessageKind::Create | MessageKind::Create2);
-
-        if depth == 0 {
-            // The journal belongs to the transaction or system call this root frame opens, so it
-            // holds only its pre-execution changes.
-            self.root_frame_entered = true;
-            self.window = Window::Transfer;
-            self.process_pre_execution(host, message.caller, is_create);
-        } else {
-            self.process_journal(host);
-        }
 
         let (call_type, from, to) = match message.kind {
             MessageKind::StaticCall => (Opcode::StaticCall, message.caller, message.call_target),
@@ -648,13 +681,36 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> InspectorState<G> {
             // `MessageKind::Call`, and any call kind evm2 adds later.
             _ => (Opcode::Call, message.caller, message.call_target),
         };
-        let gas_limit = if depth == 0 && self.tracer.is_in_system_call() {
+        let gas_limit = if evm_depth == 0 && self.tracer.is_in_system_call() {
             message.gas_limit + *SYSTEM_CALL_STATE_GAS_RESERVOIR
         } else {
             message.gas_limit
         };
+
+        if evm_depth == 0 {
+            // The wrapper opens first, so the pre-execution changes below land on it.
+            if self.wrap_root {
+                self.tracer.on_call_enter(
+                    0,
+                    call_type as u8,
+                    from,
+                    to,
+                    message.input.as_bytes(interp.memory()),
+                    gas_limit,
+                    message.value,
+                );
+            }
+
+            // The journal holds the pre-execution changes appended since the previous scan.
+            self.root_frame_entered = true;
+            self.window = Window::Transfer;
+            self.process_pre_execution(interp.host(), message.caller, is_create);
+        } else {
+            self.process_journal(interp.host());
+        }
+
         self.tracer.on_call_enter(
-            depth,
+            trace_depth,
             call_type as u8,
             from,
             to,
@@ -692,7 +748,8 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> InspectorState<G> {
         result: &MessageResult<T>,
     ) {
         let host = interp.host();
-        let depth = frame_depth(host, message);
+        let evm_depth = frame_depth(host, message);
+        let trace_depth = evm_depth + i32::from(self.wrap_root);
         let is_create = matches!(message.kind, MessageKind::Create | MessageKind::Create2);
 
         // Changes of a frame that ran no opcode (a precompile, an account without code), and the
@@ -711,7 +768,7 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> InspectorState<G> {
         // halted its root call.
         if let Some((from, to, value)) = self.pending_value_transfer.take() &&
             !matches!(result.stop, InstrStop::OutOfFunds | InstrStop::CallTooDeep) &&
-            !(depth == 0 && halted_in_runtime_gas_phase(host, message, result.stop))
+            !(evm_depth == 0 && halted_in_runtime_gas_phase(host, message, result.stop))
         {
             let from_balance = account_info(host, &from).balance;
             let to_balance = account_info(host, &to).balance;
@@ -734,17 +791,27 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> InspectorState<G> {
         let err = failed.then(|| failure_reason(result.stop, is_create));
         let gas_used = frame_gas_consumed(message.gas_limit, &result.gas, failed, is_frame_revert);
 
-        if depth == 0 {
+        if evm_depth == 0 {
             self.capture_root_exit(host, message.caller);
         }
 
         self.tracer.on_call_exit(
-            depth,
+            trace_depth,
             result.output.as_ref(),
             gas_used,
             err.as_ref().map(|e| e as &dyn std::error::Error),
             failed,
         );
+        if evm_depth == 0 && self.wrap_root {
+            self.tracer.on_call_exit(
+                0,
+                result.output.as_ref(),
+                gas_used,
+                err.as_ref().map(|e| e as &dyn std::error::Error),
+                failed,
+            );
+            self.wrap_root = false;
+        }
         // The parent frame ran the opcode that issued this call.
         self.executed_code_reported = true;
     }

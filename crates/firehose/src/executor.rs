@@ -48,7 +48,7 @@ use alloy_primitives::{logs_bloom, Address, Log, Sealable, TxKind, U256};
 use evm2::evm::{CacheDB, Db};
 use firehose_tracer::{
     pb::sf::ethereum::r#type::v2::TransactionTrace,
-    types::{ReceiptData, TransactionPlacement},
+    types::{BlockData, ReceiptData, TransactionPlacement, TxType},
 };
 use reth_evm::{
     execute::{
@@ -59,8 +59,14 @@ use reth_evm::{
 };
 use reth_execution_types::{BlockExecutionResult, BundleSource, StateUpdate};
 use reth_node_api::NodePrimitives;
-use reth_primitives_traits::{Block as BlockTrait, BlockBody, BlockTy, RecoveredBlock, TxTy};
+use reth_primitives_traits::{
+    Block as BlockTrait, BlockBody, BlockTy, RecoveredBlock, SealedBlock, TxTy,
+};
 use reth_trie_common::bundle_state::BundleState;
+
+/// Chain-specific changes [`PostTxExtras::capture_receipt_extras`] applies to a transaction's
+/// [`ReceiptData`] before the tracer ends the transaction.
+pub type ReceiptAdjust = Box<dyn FnOnce(&mut ReceiptData) + Send>;
 
 /// Chain-specific hook that emits additional post-tx balance changes after the generic
 /// gas-refund-to-sender and priority-tip-to-coinbase emissions done by the inspector.
@@ -93,6 +99,49 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     /// and before [`Self::emit_post_tx_extras`].
     fn gas_accounting(&self, _evm: &mut E, ethereum: PostTxGasAccounting) -> PostTxGasAccounting {
         ethereum
+    }
+
+    /// Transaction-aware counterpart of [`Self::gas_accounting`] receiving the mapped
+    /// [`TxType`] and the executed `evm2::TxResult`.
+    ///
+    /// Chains whose EVM does not cache per-transaction fee metadata on `E` (e.g. Morph on `evm2`,
+    /// where `l1_data_fee` and `token_fee_info` live on `tx_result.ext`) override this method.
+    /// Defaults to forwarding to [`Self::gas_accounting`].
+    fn gas_accounting_for_tx(
+        &self,
+        evm: &mut E,
+        _tx_type: TxType,
+        _tx_result: &evm2::TxResult<E::EvmTypes>,
+        ethereum: PostTxGasAccounting,
+    ) -> PostTxGasAccounting {
+        self.gas_accounting(evm, ethereum)
+    }
+
+    /// Transaction-aware counterpart of [`Self::emit_post_tx_extras`] receiving the mapped
+    /// [`TxType`] and the executed `evm2::TxResult`. Defaults to forwarding to
+    /// [`Self::emit_post_tx_extras`].
+    fn emit_post_tx_extras_for_tx<G: DerefMut<Target = firehose_tracer::Tracer>>(
+        &self,
+        evm: &mut E,
+        inspector: &FirehoseInspector<G>,
+        _tx_type: TxType,
+        _tx_result: &evm2::TxResult<E::EvmTypes>,
+        gas_used: u64,
+        base_fee: u64,
+    ) {
+        self.emit_post_tx_extras(evm, inspector, gas_used, base_fee);
+    }
+
+    /// Captures chain-specific receipt fields from the executed `tx_result` (e.g. Morph's
+    /// `MorphTrxOutput`) to adjust the [`ReceiptData`] with before `on_tx_end` / `on_tx_end_detached`.
+    ///
+    /// Returns `None` when the transaction carries no chain-specific receipt extras.
+    fn capture_receipt_extras(
+        &self,
+        _tx_type: TxType,
+        _tx_result: &evm2::TxResult<E::EvmTypes>,
+    ) -> Option<ReceiptAdjust> {
+        None
     }
 
     /// Snapshots, before the inner executor's `finish`, what the chain's own post-block changes
@@ -191,6 +240,22 @@ pub trait PreTxAdjust<E: reth_evm::Evm> {
         tx_event: &mut firehose_tracer::types::TxEvent,
         sender: Address,
     );
+
+    /// Installs `inspector` onto `evm`.
+    ///
+    /// The default calls `evm.set_inspector`, which is right whenever it installs the inspector
+    /// as is. Chains whose `E::set_inspector` wraps it in an RPC-oriented filter (for example
+    /// Morph's `FeeFrameFilter`, which hides ERC-20 token-fee frames from `debug_trace*`) override
+    /// this to install an inspector on the inner EVM directly. That lets the Firehose live tracer
+    /// see every frame the EVM runs, the filtered ones included, so the block carries the same
+    /// calls the chain executed instead of what RPC tracing shows.
+    fn install_inspector<G: DerefMut<Target = firehose_tracer::Tracer> + 'static>(
+        &self,
+        evm: &mut E,
+        inspector: FirehoseInspector<G>,
+    ) {
+        evm.set_inspector(inspector);
+    }
 }
 
 /// No-op [`PreTxAdjust`] used on Ethereum mainnet (and any chain whose envelope already carries
@@ -363,6 +428,7 @@ struct ExecutedTransaction<R> {
     result: R,
     gas_used: u64,
     blob_gas_used: u64,
+    adjust_receipt: Option<ReceiptAdjust>,
 }
 
 impl<Inner, G, Extras, Adjust> Debug for FirehoseWrappedExecutor<Inner, G, Extras, Adjust>
@@ -396,6 +462,7 @@ impl<Inner, G, Extras, Adjust> FirehoseWrappedExecutor<Inner, G, Extras, Adjust>
 where
     Inner: BlockExecutor,
     G: DerefMut<Target = firehose_tracer::Tracer> + 'static,
+    Adjust: PreTxAdjust<Inner::Evm>,
 {
     /// Like [`Self::new`] with chain-specific [`PreTxAdjust`] and [`PostTxExtras`] hooks.
     pub fn with_hooks(
@@ -406,7 +473,7 @@ where
         adjust: Adjust,
         extras: Extras,
     ) -> Self {
-        inner.evm_mut().set_inspector(inspector.clone());
+        adjust.install_inspector(inner.evm_mut(), inspector.clone());
         inner.evm_mut().set_inspect_system_calls(true);
         Self { inner, inspector, fees, withdrawals, log_index: 0, extras, adjust }
     }
@@ -447,6 +514,9 @@ where
                 log.data.data.clone(),
                 index as u32,
             ));
+        }
+        if let Some(adjust) = executed.adjust_receipt {
+            adjust(&mut receipt);
         }
         let trace = self.inspector.tracer_mut().on_tx_end_detached(Some(&receipt), None);
 
@@ -502,6 +572,7 @@ where
 
         // Chain-specific pre-tx patching of the event (e.g. OP Stack deposit nonce override).
         self.adjust.adjust_tx_event(self.inner.evm_mut(), &self.inspector, &mut tx_event, sender);
+        let tx_type = tx_event.tx_type;
         self.inspector.tracer_mut().on_tx_start(tx_event, None);
 
         // The transaction is executed and committed in two steps so the post-transaction balance
@@ -517,8 +588,10 @@ where
         let tx_result = &result.result().result;
         let gas_used = tx_result.tx_gas_used();
 
-        let accounting = self.extras.gas_accounting(
+        let accounting = self.extras.gas_accounting_for_tx(
             self.inner.evm_mut(),
+            tx_type,
+            tx_result,
             PostTxGasAccounting::ethereum(effective_gas_price, self.fees.base_fee),
         );
 
@@ -545,14 +618,18 @@ where
 
         // Chain-specific post-tx balance emissions (e.g. OP Stack fee vault credits), after the
         // generic ones so ordinals follow the handler order.
-        self.extras.emit_post_tx_extras(
+        self.extras.emit_post_tx_extras_for_tx(
             self.inner.evm_mut(),
             &self.inspector,
+            tx_type,
+            tx_result,
             gas_used,
             self.fees.base_fee,
         );
 
-        Ok(ExecutedTransaction { result, gas_used, blob_gas_used })
+        let adjust_receipt = self.extras.capture_receipt_extras(tx_type, tx_result);
+
+        Ok(ExecutedTransaction { result, gas_used, blob_gas_used, adjust_receipt })
     }
 
     /// The receipt data of the transaction just committed, with its block-wide log index start,
@@ -657,7 +734,11 @@ where
         }
 
         let gas_output = self.inner.commit_transaction(executed.result)?;
-        let receipt_data = self.committed_receipt_data(executed.gas_used, executed.blob_gas_used);
+        let mut receipt_data =
+            self.committed_receipt_data(executed.gas_used, executed.blob_gas_used);
+        if let Some(adjust) = executed.adjust_receipt {
+            adjust(&mut receipt_data);
+        }
         self.inspector.tracer_mut().on_tx_end(Some(&receipt_data), None);
 
         Ok(Some(gas_output))
@@ -779,6 +860,15 @@ pub(crate) fn account_balance(evm: &mut impl reth_evm::Evm, address: Address) ->
 /// The implementation must NOT emit `on_block_start` / `on_block_end` — those are owned
 /// by [`FirehoseBlockExecutor`] via the [`FirehoseBlockTracer`] lifecycle.
 pub trait ChainHooks<F: ConfigureEvm>: Send + Sync + Clone + Unpin + 'static {
+    /// Patch chain-specific fields on `block_data` before `on_block_start` is emitted.
+    fn adjust_block_data(
+        &self,
+        _evm_config: &F,
+        _block: &SealedBlock<<F::Primitives as NodePrimitives>::Block>,
+        _block_data: &mut BlockData,
+    ) {
+    }
+
     /// Run one traced block against `database`, using `tracer`'s inspector for mid-block events.
     /// Returns the block access list rebuilt by the execution when the header declares one.
     #[expect(clippy::type_complexity)]
@@ -832,6 +922,15 @@ where
     TxTy<F::Primitives>: Transaction + TxHashRef + SignatureFields,
     <F::Primitives as NodePrimitives>::Receipt: TxReceipt<Log = Log>,
 {
+    fn adjust_block_data(
+        &self,
+        evm_config: &F,
+        block: &SealedBlock<<F::Primitives as NodePrimitives>::Block>,
+        block_data: &mut BlockData,
+    ) {
+        evm_config.adjust_block_data(block, block_data);
+    }
+
     fn execute_one_traced(
         &self,
         evm_config: &F,
@@ -866,15 +965,32 @@ pub trait FirehoseLiveHooks: ConfigureEvm {
     type PreTxAdjust: for<'a> PreTxAdjust<EvmFor<'a, Self>> + Default;
     /// Hook that emits chain-specific balance changes after each transaction.
     type PostTxExtras: for<'a> PostTxExtras<EvmFor<'a, Self>> + Default;
+
+    /// Patch chain-specific fields on `block_data` before `on_block_start` is emitted (e.g.
+    /// Morph's `morph_next_l1_msg_index`).
+    fn adjust_block_data(
+        &self,
+        _block: &SealedBlock<BlockTy<Self::Primitives>>,
+        _block_data: &mut BlockData,
+    ) {
+    }
 }
 
 impl<F> FirehoseLiveHooks for FirehoseEvmConfig<F>
 where
     F: FirehoseLiveHooks,
-    Self: ConfigureEvm<BlockExecutorFactory = F::BlockExecutorFactory>,
+    Self: ConfigureEvm<Primitives = F::Primitives, BlockExecutorFactory = F::BlockExecutorFactory>,
 {
     type PreTxAdjust = F::PreTxAdjust;
     type PostTxExtras = F::PostTxExtras;
+
+    fn adjust_block_data(
+        &self,
+        block: &SealedBlock<BlockTy<Self::Primitives>>,
+        block_data: &mut BlockData,
+    ) {
+        self.inner.adjust_block_data(block, block_data);
+    }
 }
 
 impl<ChainSpec, EvmF> FirehoseLiveHooks for reth_evm_ethereum::EthEvmConfig<ChainSpec, EvmF>
@@ -1044,8 +1160,9 @@ where
             block.hash(),
             finalized,
         );
-        let mut tracer =
-            FirehoseBlockTracer::start::<F::Primitives>(block.sealed_block(), finalized);
+        let mut block_data = mapper::to_block_data(block.sealed_block());
+        self.hooks.adjust_block_data(&self.evm_config, block.sealed_block(), &mut block_data);
+        let mut tracer = FirehoseBlockTracer::start_with_block_data(block_data, finalized);
 
         let traced = self
             .hooks

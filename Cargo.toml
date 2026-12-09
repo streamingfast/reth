@@ -705,9 +705,10 @@ reth-firehose = { path = "crates/firehose" }
 reth-firehose-tests = { path = "crates/firehose-tests" }
 
 [patch.crates-io]
-# Detached transaction tracing, until firehose-tracer 5.8.0 is released.
-firehose-tracer = { git = "https://github.com/streamingfast/evm-firehose-tracer-rs", rev = "d35edd15f789c21af71b1e1d5e6c537f8335598e" }
-firehose-tracer-test = { git = "https://github.com/streamingfast/evm-firehose-tracer-rs", rev = "d35edd15f789c21af71b1e1d5e6c537f8335598e" }
+# Detached transaction tracing and Morph fields (streamingfast/evm-firehose-tracer-rs#47), until
+# firehose-tracer 5.8.0 is released.
+firehose-tracer = { git = "https://github.com/streamingfast/evm-firehose-tracer-rs", rev = "dae104e9806e2973954b11a2c265e817b21db39d" }
+firehose-tracer-test = { git = "https://github.com/streamingfast/evm-firehose-tracer-rs", rev = "dae104e9806e2973954b11a2c265e817b21db39d" }
 
 ## Firehose additions
 # This is needed otherwise we get flooding of debug logs around a problem that seems to happen in Reth directly.

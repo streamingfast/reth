@@ -4450,7 +4450,7 @@ checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 [[package]]
 name = "firehose-tracer"
 version = "5.7.0"
-source = "git+https://github.com/streamingfast/evm-firehose-tracer-rs?rev=d35edd15f789c21af71b1e1d5e6c537f8335598e#d35edd15f789c21af71b1e1d5e6c537f8335598e"
+source = "git+https://github.com/streamingfast/evm-firehose-tracer-rs?rev=dae104e9806e2973954b11a2c265e817b21db39d#dae104e9806e2973954b11a2c265e817b21db39d"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -4472,7 +4472,7 @@ dependencies = [
 [[package]]
 name = "firehose-tracer-test"
 version = "5.7.0"
-source = "git+https://github.com/streamingfast/evm-firehose-tracer-rs?rev=d35edd15f789c21af71b1e1d5e6c537f8335598e#d35edd15f789c21af71b1e1d5e6c537f8335598e"
+source = "git+https://github.com/streamingfast/evm-firehose-tracer-rs?rev=dae104e9806e2973954b11a2c265e817b21db39d#dae104e9806e2973954b11a2c265e817b21db39d"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",

@@ -89,6 +89,7 @@ where
         // `Tracer::block_mut` (see `payload_validator.rs` for the live path, `executor.rs`'s
         // `run_wrapped_block` for pipeline/backfill).
         block_access_list_rlp: None,
+        morph_next_l1_msg_index: None,
     }
 }
 
@@ -164,14 +165,33 @@ where
     }
 }
 
-/// `SignatureFields` provides generic access to transaction signature (r, s, v) bytes.
+/// `SignatureFields` provides generic access to transaction signature (r, s, v) bytes and
+/// optional chain-specific transaction mapping hooks.
 ///
 /// This trait is needed because reth's `SignedTransaction` does not expose a generic
 /// `signature()` method — only concrete types like `EthereumTxEnvelope` have it.
+///
+/// The mapping hooks ([`Self::firehose_tx_type`], [`Self::populate_tx_event`]) do not concern
+/// signatures. They live here because every traced transaction type already implements this
+/// trait, which avoids a new bound and an extra impl in each chain. A dedicated trait is the
+/// cleaner home for them.
 pub trait SignatureFields {
     /// Returns (r, s, v) where v is trimmed big-endian bytes (no leading zeros), matching
     /// go-ethereum's `big.Int.Bytes()` encoding used in the Firehose protocol.
     fn signature_fields(&self) -> (B256, B256, Bytes);
+
+    /// Maps the transaction's EIP-2718 type byte to Firehose's [`firehose_tracer::types::TxType`].
+    ///
+    /// Defaults to converting `raw_type` directly via `TryFrom<u8>`. Chains whose custom
+    /// transaction types share a type byte with another network (e.g. Morph `0x7e`/`0x7f`)
+    /// override this to return their own `TxType` variant.
+    fn firehose_tx_type(&self, raw_type: u8) -> Result<firehose_tracer::types::TxType, u8> {
+        raw_type.try_into().map_err(|_| raw_type)
+    }
+
+    /// Populates chain-specific fields on `event` after the standard Ethereum fields have been
+    /// mapped (e.g. Morph `morph_trx_input` / `morph_l1_message_trx_input`).
+    fn populate_tx_event(&self, _event: &mut TxEvent) {}
 }
 
 impl<Eip4844> SignatureFields for EthereumTxEnvelope<Eip4844>
@@ -220,13 +240,15 @@ pub fn signed_tx_to_tx_event<Tx>(
     v: Bytes,
 ) -> TxEvent
 where
-    Tx: alloy_consensus::Transaction + TxHashRef,
+    Tx: alloy_consensus::Transaction + TxHashRef + SignatureFields,
 {
-    TxEvent {
-        // FIXME: That is not true, what about Optimism specialized transaction types? We might
-        // to have a special mapper that knows the chain and as such is aware of some types
-        // that could not exists anywhere else. We will need to deal with this.
-        tx_type: tx.ty().try_into().expect("All transaction types handled for now"),
+    let raw_type = tx.ty();
+    let tx_type = tx.firehose_tx_type(raw_type).unwrap_or_else(|ty| {
+        panic!("unsupported transaction type 0x{ty:02x} for tx {}", tx.tx_hash())
+    });
+
+    let mut event = TxEvent {
+        tx_type,
         hash: *tx.tx_hash(),
         from: signer,
         to: tx.to(),
@@ -259,7 +281,11 @@ where
             .map(|auths| auths.iter().map(map_signed_authorization).collect())
             .unwrap_or_default(),
         account_abstraction_trx_input: None,
-    }
+        morph_trx_input: None,
+        morph_l1_message_trx_input: None,
+    };
+    tx.populate_tx_event(&mut event);
+    event
 }
 
 /// Wraps a `StateProviderBox` to implement the firehose `StateReader` trait.
