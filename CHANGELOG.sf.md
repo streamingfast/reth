@@ -7,16 +7,20 @@ This changelog covers Firehose-specific changes only. For upstream reth changes,
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## Unreleased
+## base-v2.8.1-fh3.1
 
-### Added
+### Changed
 
-- Backport upstream reth #27329: add `--engine.backfill-threshold` (env `RETH_ENGINE_BACKFILL_THRESHOLD`),
-  the largest gap between the local head and the forkchoice head that is closed by downloading
-  blocks instead of starting a pipeline (backfill) run. The default stays 32; values are clamped to
-  1024 and the block buffer grows to twice the threshold. Chains with short block times (Base,
-  200ms) can raise it so a slow pipeline cycle no longer leaves a gap larger than the threshold,
-  which kept the node in back-to-back pipeline runs and the rollup in EL sync.
+- Rebase on Base's reth fork at `releases/v2.8.1` (`2b20e42de9`, reth `v2.8.1` with three Base
+  backports), the reth version pinned by Base `v1.7.0`. `alloy-evm` moves to
+  `streamingfast/evm` `v0.39.0-sf`; `firehose-tracer` stays on 5.7.0 and the Firehose block model is
+  unchanged.
+- `--engine.backfill-threshold` (env `RETH_ENGINE_BACKFILL_THRESHOLD`) now comes from upstream
+  reth: the largest gap between the local head and the forkchoice head that is closed by
+  downloading blocks instead of starting a pipeline (backfill) run. The default stays 32; values
+  are clamped to 1024 and the block buffer grows to twice the threshold.
+- The Firehose live path never reuses prewarmed transaction results, so every transaction of a
+  traced block runs through the tracer.
 
 ### Fixed
 
