@@ -284,17 +284,23 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
         self.state.borrow_mut().root_balance_reason_override = Some(reason);
     }
 
-    /// Offsets the call depth reported to the tracer for every EVM frame of the next transaction.
+    /// Adds `offset` to the depth of every EVM frame reported to the tracer, for the next
+    /// transaction only. A chain that wraps its transactions in a synthetic root call at depth 0
+    /// passes `1`, so the EVM's own frames nest beneath the wrapper at depth 1.
     ///
-    /// Single-shot, like [`Self::set_root_balance_reason`]: [`Self::start_transaction`] latches it
-    /// for that transaction and resets it to `0` for the ones after.
+    /// Call it before the transaction starts, e.g. from [`crate::PreTxAdjust::adjust_tx_event`].
+    /// The transactions after it are back to an offset of `0` unless the hook sets it again.
     pub fn set_call_depth_offset(&self, offset: i32) {
         self.state.borrow_mut().pending_call_depth_offset = offset;
     }
 
-    /// Marks the next transaction's root call as already entered when a chain-specific hook opens
-    /// a synthetic wrapper root call before EVM execution begins. Single-shot, latched by
-    /// [`Self::start_transaction`].
+    /// Tells the inspector the next transaction's root call is already open, because a
+    /// chain-specific hook opened a synthetic wrapper root call itself. Without it, a transaction
+    /// that ran no EVM frame would get a second, frameless root call from
+    /// [`Self::trace_frameless_root_call`].
+    ///
+    /// Call it before the transaction starts, like [`Self::set_call_depth_offset`]; it applies to
+    /// the next transaction only.
     pub fn mark_root_frame_entered(&self) {
         self.state.borrow_mut().pending_root_frame_entered = true;
     }
