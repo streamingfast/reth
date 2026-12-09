@@ -102,8 +102,6 @@ serde_json.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_08.workspace = true
-alloy-rpc-types-eth.workspace = true
-firehose-tracer.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
 
 [features]
