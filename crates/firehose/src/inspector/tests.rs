@@ -10,3 +10,4 @@ mod precompile;
 mod scenario;
 mod selfdestruct;
 mod support;
+mod wrapper_root;
