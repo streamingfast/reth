@@ -170,6 +170,11 @@ where
 ///
 /// This trait is needed because reth's `SignedTransaction` does not expose a generic
 /// `signature()` method — only concrete types like `EthereumTxEnvelope` have it.
+///
+/// The mapping hooks ([`Self::firehose_tx_type`], [`Self::populate_tx_event`]) do not concern
+/// signatures. They live here because every traced transaction type already implements this
+/// trait, which avoids a new bound and an extra impl in each chain. A dedicated trait is the
+/// cleaner home for them.
 pub trait SignatureFields {
     /// Returns (r, s, v) where v is trimmed big-endian bytes (no leading zeros), matching
     /// go-ethereum's `big.Int.Bytes()` encoding used in the Firehose protocol.
