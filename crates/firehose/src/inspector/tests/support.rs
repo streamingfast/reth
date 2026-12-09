@@ -465,6 +465,8 @@ pub(super) fn legacy_tx_event() -> firehose_tracer::types::TxEvent {
         blob_hashes: Vec::new(),
         set_code_authorizations: Vec::new(),
         account_abstraction_trx_input: None,
+        morph_trx_input: None,
+        morph_l1_message_trx_input: None,
     }
 }
 

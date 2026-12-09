@@ -97,8 +97,8 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
         ethereum
     }
 
-    /// Transaction-aware counterpart of [`Self::gas_accounting`] receiving the executed
-    /// `evm2::TxResult` and mapped [`TxType`].
+    /// Transaction-aware counterpart of [`Self::gas_accounting`] receiving the mapped
+    /// [`TxType`] and the executed `evm2::TxResult`.
     ///
     /// Chains whose EVM does not cache per-transaction fee metadata on `E` (e.g. Morph on `evm2`,
     /// where `l1_data_fee` and `token_fee_info` live on `tx_result.ext`) override this method.
@@ -106,22 +106,22 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     fn gas_accounting_for_tx(
         &self,
         evm: &mut E,
-        _tx_result: &evm2::TxResult<E::EvmTypes>,
         _tx_type: TxType,
+        _tx_result: &evm2::TxResult<E::EvmTypes>,
         ethereum: PostTxGasAccounting,
     ) -> PostTxGasAccounting {
         self.gas_accounting(evm, ethereum)
     }
 
-    /// Transaction-aware counterpart of [`Self::emit_post_tx_extras`] receiving the executed
-    /// `evm2::TxResult` and mapped [`TxType`]. Defaults to forwarding to
+    /// Transaction-aware counterpart of [`Self::emit_post_tx_extras`] receiving the mapped
+    /// [`TxType`] and the executed `evm2::TxResult`. Defaults to forwarding to
     /// [`Self::emit_post_tx_extras`].
     fn emit_post_tx_extras_for_tx<G: DerefMut<Target = firehose_tracer::Tracer>>(
         &self,
         evm: &mut E,
         inspector: &FirehoseInspector<G>,
-        _tx_result: &evm2::TxResult<E::EvmTypes>,
         _tx_type: TxType,
+        _tx_result: &evm2::TxResult<E::EvmTypes>,
         gas_used: u64,
         base_fee: u64,
     ) {
@@ -129,14 +129,14 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     }
 
     /// Captures chain-specific receipt fields from the executed `tx_result` (e.g. Morph's
-    /// `MorphTrxOutput`) to apply onto [`ReceiptData`] before `on_tx_end` / `on_tx_end_detached`.
+    /// `MorphTrxOutput`) to adjust the [`ReceiptData`] with before `on_tx_end` / `on_tx_end_detached`.
     ///
     /// Returns `None` when the transaction carries no chain-specific receipt extras.
     #[expect(clippy::type_complexity)]
     fn capture_receipt_extras(
         &self,
-        _tx_result: &evm2::TxResult<E::EvmTypes>,
         _tx_type: TxType,
+        _tx_result: &evm2::TxResult<E::EvmTypes>,
     ) -> Option<Box<dyn FnOnce(&mut ReceiptData) + Send>> {
         None
     }
@@ -422,7 +422,7 @@ struct ExecutedTransaction<R> {
     result: R,
     gas_used: u64,
     blob_gas_used: u64,
-    apply_receipt_extras: Option<Box<dyn FnOnce(&mut ReceiptData) + Send>>,
+    adjust_receipt: Option<Box<dyn FnOnce(&mut ReceiptData) + Send>>,
 }
 
 impl<Inner, G, Extras, Adjust> Debug for FirehoseWrappedExecutor<Inner, G, Extras, Adjust>
@@ -509,8 +509,8 @@ where
                 index as u32,
             ));
         }
-        if let Some(apply) = executed.apply_receipt_extras {
-            apply(&mut receipt);
+        if let Some(adjust) = executed.adjust_receipt {
+            adjust(&mut receipt);
         }
         let trace = self.inspector.tracer_mut().on_tx_end_detached(Some(&receipt), None);
 
@@ -584,8 +584,8 @@ where
 
         let accounting = self.extras.gas_accounting_for_tx(
             self.inner.evm_mut(),
-            tx_result,
             tx_type,
+            tx_result,
             PostTxGasAccounting::ethereum(effective_gas_price, self.fees.base_fee),
         );
 
@@ -615,15 +615,15 @@ where
         self.extras.emit_post_tx_extras_for_tx(
             self.inner.evm_mut(),
             &self.inspector,
-            tx_result,
             tx_type,
+            tx_result,
             gas_used,
             self.fees.base_fee,
         );
 
-        let apply_receipt_extras = self.extras.capture_receipt_extras(tx_result, tx_type);
+        let adjust_receipt = self.extras.capture_receipt_extras(tx_type, tx_result);
 
-        Ok(ExecutedTransaction { result, gas_used, blob_gas_used, apply_receipt_extras })
+        Ok(ExecutedTransaction { result, gas_used, blob_gas_used, adjust_receipt })
     }
 
     /// The receipt data of the transaction just committed, with its block-wide log index start,
@@ -730,8 +730,8 @@ where
         let gas_output = self.inner.commit_transaction(executed.result)?;
         let mut receipt_data =
             self.committed_receipt_data(executed.gas_used, executed.blob_gas_used);
-        if let Some(apply) = executed.apply_receipt_extras {
-            apply(&mut receipt_data);
+        if let Some(adjust) = executed.adjust_receipt {
+            adjust(&mut receipt_data);
         }
         self.inspector.tracer_mut().on_tx_end(Some(&receipt_data), None);
 

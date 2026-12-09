@@ -9,6 +9,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Added
+
+- Chain-agnostic Firehose hooks for embedders such as Morph, all defaulting to today's behavior:
+  `SignatureFields::firehose_tx_type` and `populate_tx_event`; `adjust_block_data` on
+  `FirehoseLiveHooks` and `ChainHooks`, plus `emit_genesis_block_on_empty_chain_with_adjust`;
+  `PostTxExtras::gas_accounting_for_tx`, `emit_post_tx_extras_for_tx` and `capture_receipt_extras`;
+  `PreTxAdjust::install_inspector`; and `FirehoseInspector::set_call_depth_offset` and
+  `mark_root_frame_entered` for multi-frame transactions. Requires a `firehose-tracer` carrying the
+  Morph block, transaction and receipt fields
+  ([evm-firehose-tracer-rs#47](https://github.com/streamingfast/evm-firehose-tracer-rs/pull/47)).
+
 ### Fixed
 
 - Emit the pre-Merge block reward (`REASON_REWARD_MINE_BLOCK`) and uncle rewards

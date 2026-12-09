@@ -231,6 +231,14 @@ struct InspectorState<G> {
     /// synthetic wrapper root call at `depth = 0` so top-level EVM frames nest beneath it at
     /// `depth = 1`.
     call_depth_offset: i32,
+
+    /// Offset the next transaction starts with, set by a hook before the transaction starts and
+    /// latched into [`Self::call_depth_offset`] by [`FirehoseInspector::start_transaction`].
+    pending_call_depth_offset: i32,
+
+    /// Whether the next transaction starts with its root frame already entered, see
+    /// [`FirehoseInspector::mark_root_frame_entered`].
+    pending_root_frame_entered: bool,
 }
 
 impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
@@ -253,6 +261,8 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
                 root_frame_entered: false,
                 executed_code_reported: false,
                 call_depth_offset: 0,
+                pending_call_depth_offset: 0,
+                pending_root_frame_entered: false,
             })),
         }
     }
@@ -274,16 +284,19 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
         self.state.borrow_mut().root_balance_reason_override = Some(reason);
     }
 
-    /// Offsets the call depth reported to the tracer for every EVM frame in the current
-    /// transaction. Reset to `0` by [`Self::start_transaction`].
+    /// Offsets the call depth reported to the tracer for every EVM frame of the next transaction.
+    ///
+    /// Single-shot, like [`Self::set_root_balance_reason`]: [`Self::start_transaction`] latches it
+    /// for that transaction and resets it to `0` for the ones after.
     pub fn set_call_depth_offset(&self, offset: i32) {
-        self.state.borrow_mut().call_depth_offset = offset;
+        self.state.borrow_mut().pending_call_depth_offset = offset;
     }
 
-    /// Marks the transaction's root call as already entered when a chain-specific hook opens a
-    /// synthetic wrapper root call before EVM execution begins.
+    /// Marks the next transaction's root call as already entered when a chain-specific hook opens
+    /// a synthetic wrapper root call before EVM execution begins. Single-shot, latched by
+    /// [`Self::start_transaction`].
     pub fn mark_root_frame_entered(&self) {
-        self.state.borrow_mut().root_frame_entered = true;
+        self.state.borrow_mut().pending_root_frame_entered = true;
     }
 
     /// Resets the per-transaction state that must not carry over from whatever ran before, a
@@ -301,9 +314,9 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
         state.post_exec_balances.clear();
         state.deferred_creator_nonce = None;
         state.log_block_index = log_index_start;
-        state.root_frame_entered = false;
+        state.root_frame_entered = std::mem::take(&mut state.pending_root_frame_entered);
         state.executed_code_reported = false;
-        state.call_depth_offset = 0;
+        state.call_depth_offset = std::mem::take(&mut state.pending_call_depth_offset);
     }
 
     /// Whether the current transaction opened its root frame, see
