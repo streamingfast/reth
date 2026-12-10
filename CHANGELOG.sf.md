@@ -7,6 +7,14 @@ This changelog covers Firehose-specific changes only. For upstream reth changes,
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## op-reth-v2.12.0-fh3.1
+
+### Changed
+
+- Merged ethereum-optimism/reth `op-v2.8.1-1`, the reth pin of op-reth v2.12.0: a syncing node no
+  longer penalizes peers for empty header or body responses and prefers peers whose last response
+  was fine. Block execution and the Firehose output are unchanged.
+
 ## op-reth-v2.11.0-fh3.1-1
 
 ### Fixed
