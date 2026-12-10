@@ -7,7 +7,16 @@ This changelog covers Firehose-specific changes only. For upstream reth changes,
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## Unreleased
+## reth-v2.12.1-fh3.1
+
+### Changed
+
+- Update to upstream reth [v2.12.1](https://github.com/paradigmxyz/reth/releases/tag/v2.12.1)
+  (through [v2.12.0](https://github.com/paradigmxyz/reth/releases/tag/v2.12.0)), which schedules
+  Amsterdam on Hoodi at timestamp `1797361944` (2026-12-15 19:12:24 UTC). Hoodi nodes must run
+  this release before then. Mainnet and Sepolia schedules do not change. v2.12.1 updates
+  `serde_json` to 1.0.157 for RUSTSEC-2026-0649.
+- The Firehose image builds with Rust 1.100, the minimum version reth v2.12.0 supports.
 
 ### Added
 
