@@ -138,6 +138,7 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     /// Returns `None` when the transaction carries no chain-specific receipt extras.
     fn capture_receipt_extras(
         &self,
+        _evm: &mut E,
         _tx_type: TxType,
         _tx_result: &evm2::TxResult<E::EvmTypes>,
     ) -> Option<ReceiptAdjust> {
@@ -581,6 +582,7 @@ where
         let result = match self.inner.execute_transaction_without_commit((tx_env, &recovered)) {
             Ok(result) => result,
             Err(err) => {
+                self.inspector.finish_wrapped_root_call(0);
                 self.inspector.tracer_mut().on_tx_end_detached(None, Some(&err));
                 return Err(err);
             }
@@ -616,8 +618,9 @@ where
             |address| account_balance(evm, address),
         );
 
-        // Chain-specific post-tx balance emissions (e.g. OP Stack fee vault credits), after the
-        // generic ones so ordinals follow the handler order.
+        // Chain-specific post-tx balance emissions (e.g. OP Stack fee vault credits) and
+        // synthetic post-tx child calls under an active wrapper root, after the generic ones so
+        // ordinals follow the handler order.
         self.extras.emit_post_tx_extras_for_tx(
             self.inner.evm_mut(),
             &self.inspector,
@@ -626,8 +629,10 @@ where
             gas_used,
             self.fees.base_fee,
         );
+        self.inspector.finish_wrapped_root_call(gas_used);
 
-        let adjust_receipt = self.extras.capture_receipt_extras(tx_type, tx_result);
+        let adjust_receipt =
+            self.extras.capture_receipt_extras(self.inner.evm_mut(), tx_type, tx_result);
 
         Ok(ExecutedTransaction { result, gas_used, blob_gas_used, adjust_receipt })
     }

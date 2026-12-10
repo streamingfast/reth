@@ -24,7 +24,7 @@ pub use executor::{
     record_block_access_list, run_wrapped_block, BlockFees, ChainHooks, EthPostTxExtras,
     FirehoseBlockExecutor, FirehoseEvmConfig, FirehoseLiveHooks, FirehoseWrappedExecutor,
     LiveChainHooks, NoChainHooks, NoPostTxExtras, NoPreTxAdjust, Ommer, PostBlockChanges,
-    PostTxExtras, PreTxAdjust, TracedTransaction,
+    PostTxExtras, PreTxAdjust, ReceiptAdjust, TracedTransaction,
 };
 pub use finality::{finalized_ref_for_block, finalized_ref_for_canonical_block};
 pub use firehose_tracer::types::FinalizedBlockRef;
@@ -32,7 +32,7 @@ pub use init::{
     emit_genesis_block_on_empty_chain, emit_genesis_block_on_empty_chain_with_adjust,
     init_blockchain,
 };
-pub use inspector::{FirehoseInspector, FramelessTx, PostTxGasAccounting};
+pub use inspector::{FirehoseInspector, FramelessTx, PostTxGasAccounting, WrapperRootCall};
 
 use std::{
     io::Write,

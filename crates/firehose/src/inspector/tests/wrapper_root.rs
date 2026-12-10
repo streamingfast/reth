@@ -19,10 +19,10 @@ impl<E: reth_evm::Evm> PreTxAdjust<E> for WrapperRoot {
         &self,
         _evm: &mut E,
         inspector: &FirehoseInspector<G>,
-        _tx_event: &mut firehose_tracer::types::TxEvent,
+        tx_event: &mut firehose_tracer::types::TxEvent,
         _sender: Address,
     ) {
-        inspector.wrap_in_root_call();
+        inspector.wrap_in_root_call(WrapperRootCall::from_tx_event(tx_event));
     }
 }
 
@@ -109,7 +109,9 @@ fn frameless_root_call_nests_under_the_wrapper_root() {
     assert!(plain.calls[0].status_failed, "the root call runs out of gas");
     let depths: Vec<_> = wrapped.calls.iter().map(|call| call.depth).collect();
     assert_eq!(depths, [0, 1]);
-    assert!(wrapped.calls.iter().all(|call| call.status_failed));
+    assert!(!wrapped.calls[0].status_failed, "the synthetic wrapper root is never failed");
+    assert!(!wrapped.calls[0].executed_code, "the synthetic wrapper root runs no code");
+    assert!(wrapped.calls[1].status_failed, "the frameless inner call runs out of gas");
     assert_eq!(wrapped.gas_used, plain.gas_used);
     assert_eq!(state_changes(wrapped), state_changes(plain));
 }
