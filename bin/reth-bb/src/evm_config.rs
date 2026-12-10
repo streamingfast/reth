@@ -143,6 +143,7 @@ where
 {
     type PreTxAdjust = reth_firehose::NoPreTxAdjust;
     type PostTxExtras = reth_firehose::NoPostTxExtras;
+    type PreExecutionWrites = reth_firehose::NoPreExecutionWrites;
 }
 
 impl<C> ConfigureEvm for BbEvmConfig<C>

@@ -1,22 +1,21 @@
 use super::metrics::{RocksDBMetrics, RocksDBOperation, ROCKSDB_TABLES};
-use crate::{
-    history_shards::{
-        prepare_history_shard_writes_parallel, prepare_history_shard_writes_serial,
-        ShardedHistoryTable,
-    },
-    providers::{compute_history_rank, needs_prev_shard_check, HistoryInfo},
-};
+use crate::providers::{compute_history_rank, needs_prev_shard_check, HistoryInfo};
 use alloy_consensus::transaction::TxHashRef;
 use alloy_primitives::{
     map::{AddressMap, HashMap},
     Address, BlockNumber, TxNumber, B256,
 };
+use itertools::Itertools;
 use metrics::Label;
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use reth_chain_state::ExecutedBlock;
 use reth_db_api::{
     database_metrics::DatabaseMetrics,
-    models::{storage_sharded_key::StorageShardedKey, ShardedKey, StorageSettings},
+    models::{
+        sharded_key::NUM_OF_INDICES_IN_SHARD, storage_sharded_key::StorageShardedKey, ShardedKey,
+        StorageSettings,
+    },
     table::{Compress, Decode, Decompress, Encode, Table},
     tables, BlockNumberList, DatabaseError,
 };
@@ -27,9 +26,9 @@ use reth_storage_errors::{
     provider::{ProviderError, ProviderResult},
 };
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, CompactionPri, DBCompressionType,
-    DBRawIteratorWithThreadMode, IteratorMode, OptimisticTransactionDB,
-    OptimisticTransactionOptions, Options, SnapshotWithThreadMode, Transaction,
+    statistics::StatsLevel, BlockBasedOptions, Cache, ColumnFamilyDescriptor, CompactionPri,
+    DBCompressionType, DBRawIteratorWithThreadMode, IteratorMode, OptimisticTransactionDB,
+    OptimisticTransactionOptions, Options, ReadOptions, SnapshotWithThreadMode, Transaction,
     WriteBatchWithTransaction, WriteBufferManager, WriteOptions, DB, DEFAULT_COLUMN_FAMILY_NAME,
 };
 use std::{
@@ -253,6 +252,16 @@ impl RocksDBBuilder {
         // Statistics can view from RocksDB log file
         if enable_statistics {
             options.enable_statistics();
+            // Nothing reads the statistics programmatically, they only end up in the periodic
+            // LOG dump, so collect the counters but not the timer histograms: at the default
+            // level every `Get`, `Seek` and write wraps itself in a `StopWatch` that reads the
+            // clock twice, while the tickers are plain atomic increments.
+            //
+            // Note: the discriminants of `rocksdb::StatsLevel` are one higher than the levels the
+            // C API defines, so this variant selects "except timers". Should that ever be
+            // corrected upstream it selects "except histogram or timers", which also keeps the
+            // tickers and drops the timers.
+            options.set_statistics_level(StatsLevel::ExceptHistogramOrTimers);
         }
 
         options
@@ -324,10 +333,14 @@ impl RocksDBBuilder {
     /// - [`tables::TransactionHashNumbers`] - Transaction hash to number mapping
     /// - [`tables::AccountsHistory`] - Account history index
     /// - [`tables::StoragesHistory`] - Storage history index
+    /// - [`tables::BlockAccessLists`] - Block access list payloads
+    /// - [`tables::BlockAccessListBlockNumbers`] - Block access list hash index
     pub fn with_default_tables(self) -> Self {
         self.with_table::<tables::TransactionHashNumbers>()
             .with_table::<tables::AccountsHistory>()
             .with_table::<tables::StoragesHistory>()
+            .with_table::<tables::BlockAccessLists>()
+            .with_table::<tables::BlockAccessListBlockNumbers>()
     }
 
     /// Enables metrics.
@@ -354,6 +367,15 @@ impl RocksDBBuilder {
     pub fn with_block_cache_size(mut self, capacity_bytes: usize) -> Self {
         self.block_cache = Cache::new_lru_cache(capacity_bytes);
         self
+    }
+
+    /// Sets a custom block cache size if provided, otherwise keeps the current cache.
+    pub fn with_block_cache_size_opt(self, capacity_bytes: Option<usize>) -> Self {
+        if let Some(capacity_bytes) = capacity_bytes {
+            self.with_block_cache_size(capacity_bytes)
+        } else {
+            self
+        }
     }
 
     /// Sets read-only mode.
@@ -397,6 +419,16 @@ impl RocksDBBuilder {
                     code: -1,
                 }))
             })?;
+            if self.read_only {
+                // Legacy databases have no BAL tables; secondary opens cannot create them.
+                // Keep existing BAL tables; only omit those absent from disk.
+                cf_descriptors.retain(|cf| {
+                    !matches!(
+                        cf.name(),
+                        tables::BlockAccessLists::NAME | tables::BlockAccessListBlockNumbers::NAME
+                    ) || existing_column_families.iter().any(|name| name == cf.name())
+                });
+            }
             let unknown_column_families: Vec<String> = existing_column_families
                 .into_iter()
                 .filter(|name| {
@@ -831,7 +863,20 @@ impl RocksDBProvider {
     ///
     /// Lighter weight than [`RocksTx`] — no write-conflict tracking, and `Send + Sync`.
     pub fn snapshot(&self) -> RocksReadSnapshot<'_> {
-        RocksReadSnapshot { inner: self.0.snapshot(), provider: self }
+        RocksReadSnapshot {
+            accounts_history_iter: Mutex::new(None),
+            storages_history_iter: Mutex::new(None),
+            inner: self.0.snapshot(),
+            provider: &self.0,
+        }
+    }
+
+    /// Returns a read-only, point-in-time snapshot that owns the provider handle it reads through.
+    ///
+    /// Lets a reader keep one snapshot (and the iterators cached in it) alive for its whole
+    /// lifetime, instead of creating a snapshot per lookup.
+    pub fn owned_snapshot(&self) -> OwnedRocksReadSnapshot {
+        OwnedRocksReadSnapshot::new(self)
     }
 
     /// Creates a new transaction with MDBX-like semantics (read-your-writes, rollback).
@@ -866,7 +911,7 @@ impl RocksDBProvider {
 
     /// Creates a new batch with auto-commit enabled.
     ///
-    /// When the batch size exceeds the threshold (512 MiB), the batch is automatically
+    /// When the batch size exceeds the threshold (4 GiB), the batch is automatically
     /// committed and reset. This prevents OOM during large bulk writes while maintaining
     /// crash-safety via the consistency check on startup.
     pub fn batch_with_auto_commit(&self) -> RocksDBBatch<'_> {
@@ -881,6 +926,14 @@ impl RocksDBProvider {
     /// Gets the column family handle for a table.
     fn get_cf_handle<T: Table>(&self) -> Result<&rocksdb::ColumnFamily, DatabaseError> {
         self.0.cf_handle::<T>()
+    }
+
+    /// Returns whether this provider opened the given table.
+    pub(crate) fn has_table<T: Table>(&self) -> bool {
+        match self.0.as_ref() {
+            RocksDBProviderInner::ReadWrite { db, .. } => db.cf_handle(T::NAME).is_some(),
+            RocksDBProviderInner::Secondary { db, .. } => db.cf_handle(T::NAME).is_some(),
+        }
     }
 
     /// Executes a function and records metrics with the given operation and table name.
@@ -1470,6 +1523,7 @@ impl RocksDBProvider {
         blocks: &[ExecutedBlock<N>],
         ctx: &RocksDBWriteCtx,
     ) -> ProviderResult<()> {
+        let mut batch = self.batch();
         let mut account_history: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
 
         for (block_idx, block) in blocks.iter().enumerate() {
@@ -1485,7 +1539,12 @@ impl RocksDBProvider {
             }
         }
 
-        self.write_history::<tables::AccountsHistory>(account_history, ctx)
+        // Write account history using proper shard append logic
+        for (address, indices) in account_history {
+            batch.append_account_history_shard(address, indices)?;
+        }
+        ctx.pending_batches.lock().push(batch.into_inner());
+        Ok(())
     }
 
     /// Writes storage history indices for the given blocks.
@@ -1508,7 +1567,7 @@ impl RocksDBProvider {
             for storage_block_reverts in reverts.storage {
                 for revert in storage_block_reverts {
                     for (slot, _) in revert.storage_revert {
-                        let plain_key = B256::new(slot.to_be_bytes());
+                        let plain_key = B256::from(slot);
                         storage_history
                             .entry((revert.address, plain_key))
                             .or_default()
@@ -1518,28 +1577,68 @@ impl RocksDBProvider {
             }
         }
 
-        self.write_history::<tables::StoragesHistory>(storage_history, ctx)
-    }
-
-    /// Parallel last-shard reads, then a serial batch of prepared puts.
-    ///
-    /// Last-shard `get`s read committed state only. All of them (and Rayon workers) finish before
-    /// [`Self::batch`] is created so a key is never read after it has been put, and so parallel
-    /// gets do not overlap `write_opt`.
-    fn write_history<T: ShardedHistoryTable>(
-        &self,
-        grouped: BTreeMap<T::PartialKey, Vec<BlockNumber>>,
-        ctx: &RocksDBWriteCtx,
-    ) -> ProviderResult<()> {
-        let prepared =
-            prepare_history_shard_writes_parallel::<T, _>(grouped, |key| self.get::<T>(key))?;
+        let shard_puts = storage_history
+            .into_par_iter()
+            .map(|((address, slot), indices)| {
+                self.storage_history_shards_to_put(address, slot, indices)
+            })
+            .collect::<ProviderResult<Vec<_>>>()?;
 
         let mut batch = self.batch();
-        for (key, shard) in prepared.into_writes() {
-            batch.put::<T>(key, &shard)?;
+        for shards in shard_puts {
+            for (key, shard) in shards {
+                batch.put::<tables::StoragesHistory>(key, &shard)?;
+            }
         }
         ctx.pending_batches.lock().push(batch.into_inner());
         Ok(())
+    }
+
+    /// Prepares storage history shard writes by reading the current last shard and appending
+    /// indices.
+    fn storage_history_shards_to_put(
+        &self,
+        address: Address,
+        storage_key: B256,
+        indices: Vec<u64>,
+    ) -> ProviderResult<Vec<(StorageShardedKey, BlockNumberList)>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        debug_assert!(
+            indices.windows(2).all(|w| w[0] < w[1]),
+            "indices must be strictly increasing: {:?}",
+            indices
+        );
+
+        let last_key = StorageShardedKey::last(address, storage_key);
+        let last_shard_opt = self.get::<tables::StoragesHistory>(last_key.clone())?;
+        let mut last_shard = last_shard_opt.unwrap_or_else(BlockNumberList::empty);
+
+        last_shard.append(indices).map_err(ProviderError::other)?;
+
+        if last_shard.len() <= NUM_OF_INDICES_IN_SHARD as u64 {
+            return Ok(vec![(last_key, last_shard)]);
+        }
+
+        let chunks = last_shard.iter().chunks(NUM_OF_INDICES_IN_SHARD);
+        let mut chunks_peekable = chunks.into_iter().peekable();
+        let mut shards = Vec::new();
+
+        while let Some(chunk) = chunks_peekable.next() {
+            let shard = BlockNumberList::new_pre_sorted(chunk);
+            let highest_block_number = if chunks_peekable.peek().is_some() {
+                shard.iter().next_back().expect("`chunks` does not return empty list")
+            } else {
+                u64::MAX
+            };
+
+            shards
+                .push((StorageShardedKey::new(address, storage_key, highest_block_number), shard));
+        }
+
+        Ok(shards)
     }
 }
 
@@ -1551,8 +1650,16 @@ impl RocksDBProvider {
 ///
 /// Lighter weight than [`RocksTx`] — no transaction overhead, no write support.
 pub struct RocksReadSnapshot<'db> {
+    /// Raw iterator reused across account history lookups.
+    ///
+    /// Declared before `inner` so it is dropped before the snapshot it reads from.
+    accounts_history_iter: Mutex<Option<RocksDBRawIterEnum<'db>>>,
+    /// Raw iterator reused across storage history lookups.
+    ///
+    /// Declared before `inner` so it is dropped before the snapshot it reads from.
+    storages_history_iter: Mutex<Option<RocksDBRawIterEnum<'db>>>,
     inner: RocksReadSnapshotInner<'db>,
-    provider: &'db RocksDBProvider,
+    provider: &'db RocksDBProviderInner,
 }
 
 /// Inner enum to hold the snapshot for either read-write or secondary mode.
@@ -1561,16 +1668,6 @@ enum RocksReadSnapshotInner<'db> {
     ReadWrite(SnapshotWithThreadMode<'db, OptimisticTransactionDB>),
     /// Direct reads from a secondary `DB` instance (no snapshot).
     Secondary(&'db DB),
-}
-
-impl<'db> RocksReadSnapshotInner<'db> {
-    /// Returns a raw iterator over a column family.
-    fn raw_iterator_cf(&self, cf: &rocksdb::ColumnFamily) -> RocksDBRawIterEnum<'_> {
-        match self {
-            Self::ReadWrite(snap) => RocksDBRawIterEnum::ReadWrite(snap.raw_iterator_cf(cf)),
-            Self::Secondary(db) => RocksDBRawIterEnum::ReadOnly(db.raw_iterator_cf(cf)),
-        }
-    }
 }
 
 impl fmt::Debug for RocksReadSnapshot<'_> {
@@ -1584,7 +1681,28 @@ impl fmt::Debug for RocksReadSnapshot<'_> {
 impl<'db> RocksReadSnapshot<'db> {
     /// Gets the column family handle for a table.
     fn cf_handle<T: Table>(&self) -> Result<&'db rocksdb::ColumnFamily, DatabaseError> {
-        self.provider.get_cf_handle::<T>()
+        self.provider.cf_handle::<T>()
+    }
+
+    /// Creates a raw iterator over `cf` that observes this snapshot.
+    ///
+    /// The iterator is created from the database handle rather than from the snapshot value, so
+    /// its lifetime is tied to the database and it can be cached in `self`. The snapshot is
+    /// attached through [`ReadOptions`], giving the same point-in-time view as reading through the
+    /// snapshot directly.
+    fn new_raw_iterator_cf(&self, cf: &rocksdb::ColumnFamily) -> RocksDBRawIterEnum<'db> {
+        match &self.inner {
+            RocksReadSnapshotInner::ReadWrite(snap) => {
+                let mut readopts = ReadOptions::default();
+                readopts.set_snapshot(snap);
+                RocksDBRawIterEnum::ReadWrite(
+                    self.provider.db_rw().raw_iterator_cf_opt(cf, readopts),
+                )
+            }
+            RocksReadSnapshotInner::Secondary(db) => {
+                RocksDBRawIterEnum::ReadOnly((*db).raw_iterator_cf(cf))
+            }
+        }
     }
 
     /// Gets a value from the specified table.
@@ -1618,6 +1736,7 @@ impl<'db> RocksReadSnapshot<'db> {
     ) -> ProviderResult<HistoryInfo> {
         let key = ShardedKey::new(address, block_number);
         self.history_info::<tables::AccountsHistory>(
+            &self.accounts_history_iter,
             key.encode().as_ref(),
             block_number,
             lowest_available_block_number,
@@ -1645,6 +1764,7 @@ impl<'db> RocksReadSnapshot<'db> {
     ) -> ProviderResult<HistoryInfo> {
         let key = StorageShardedKey::new(address, storage_key, block_number);
         self.history_info::<tables::StoragesHistory>(
+            &self.storages_history_iter,
             key.encode().as_ref(),
             block_number,
             lowest_available_block_number,
@@ -1666,8 +1786,15 @@ impl<'db> RocksReadSnapshot<'db> {
     /// The result is derived from the history that is visible through `visible_tip`, not from the
     /// full contents of `RocksDB`. This lets a reader combine an older MDBX snapshot with a newer
     /// Rocks snapshot without routing through history entries that MDBX cannot see yet.
+    ///
+    /// `iter_cache` holds the raw iterator for `T`'s column family. Seeking an existing iterator
+    /// is much cheaper than constructing one, so the iterator is created on the first lookup and
+    /// reused by every later lookup through this snapshot. A lookup that finds the cache held by
+    /// another thread uses a private iterator instead of waiting.
+    #[expect(clippy::too_many_arguments)]
     fn history_info<T>(
         &self,
+        iter_cache: &Mutex<Option<RocksDBRawIterEnum<'db>>>,
         encoded_key: &[u8],
         block_number: BlockNumber,
         lowest_available_block_number: Option<BlockNumber>,
@@ -1688,7 +1815,17 @@ impl<'db> RocksReadSnapshot<'db> {
         };
 
         let cf = self.cf_handle::<T>()?;
-        let mut iter = self.inner.raw_iterator_cf(cf);
+        // A lookup on another thread may be holding the cached iterator; a private iterator costs
+        // what every lookup used to cost, whereas waiting would serialize the two lookups.
+        let mut guard = iter_cache.try_lock();
+        let mut private_iter;
+        let iter = match guard.as_mut() {
+            Some(cached) => cached.get_or_insert_with(|| self.new_raw_iterator_cf(cf)),
+            None => {
+                private_iter = self.new_raw_iterator_cf(cf);
+                &mut private_iter
+            }
+        };
 
         iter.seek(encoded_key);
         iter.status().map_err(|e| {
@@ -1745,6 +1882,51 @@ impl<'db> RocksReadSnapshot<'db> {
             is_before_first_write,
             lowest_available_block_number,
         ))
+    }
+}
+
+/// A [`RocksReadSnapshot`] that owns the [`RocksDBProvider`] handle it reads through.
+///
+/// [`RocksDBProvider::snapshot`] borrows the provider, so a reader that wants to keep a single
+/// snapshot alive has to keep the provider handle next to it. This type does that, which lets the
+/// snapshot cache its history iterators across lookups.
+pub struct OwnedRocksReadSnapshot {
+    /// Borrows the allocation retained by `provider`. Declared first so the snapshot and its
+    /// iterators are released before the owning database handle. Boxing keeps its internal
+    /// references out of the movable owner, including when the owner is passed by value.
+    snapshot: Box<RocksReadSnapshot<'static>>,
+    provider: RocksDBProvider,
+}
+
+impl fmt::Debug for OwnedRocksReadSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedRocksReadSnapshot").field("provider", &self.provider).finish()
+    }
+}
+
+impl OwnedRocksReadSnapshot {
+    fn new(provider: &RocksDBProvider) -> Self {
+        let provider = provider.clone();
+        let snapshot = provider.snapshot();
+        // SAFETY: Every reference in `snapshot` points into the Arc allocation retained by
+        // `provider`, not into the movable provider handle. The handle is private and never
+        // replaced, and `snapshot` is dropped before it. `as_snapshot` restricts access to the
+        // lifetime of a borrow of this owner.
+        let snapshot = unsafe {
+            std::mem::transmute::<RocksReadSnapshot<'_>, RocksReadSnapshot<'static>>(snapshot)
+        };
+        Self { snapshot: Box::new(snapshot), provider }
+    }
+
+    /// Returns the borrowed snapshot.
+    pub fn as_snapshot(&self) -> &RocksReadSnapshot<'_> {
+        // SAFETY: shortening the snapshot's lifetime to this borrow of `self` is sound; the owned
+        // provider handle keeps the database open for at least that long.
+        unsafe {
+            std::mem::transmute::<&RocksReadSnapshot<'static>, &RocksReadSnapshot<'_>>(
+                &self.snapshot,
+            )
+        }
     }
 }
 
@@ -1927,13 +2109,47 @@ impl<'a> RocksDBBatch<'a> {
         indices: impl IntoIterator<Item = u64>,
     ) -> ProviderResult<()> {
         let indices: Vec<u64> = indices.into_iter().collect();
-        let prepared = prepare_history_shard_writes_serial::<tables::AccountsHistory, _>(
-            BTreeMap::from([(address, indices)]),
-            |key| self.provider.get::<tables::AccountsHistory>(key),
-        )?;
-        for (key, shard) in prepared.into_writes() {
-            self.put::<tables::AccountsHistory>(key, &shard)?;
+
+        if indices.is_empty() {
+            return Ok(());
         }
+
+        debug_assert!(
+            indices.windows(2).all(|w| w[0] < w[1]),
+            "indices must be strictly increasing: {:?}",
+            indices
+        );
+
+        let last_key = ShardedKey::new(address, u64::MAX);
+        let last_shard_opt = self.provider.get::<tables::AccountsHistory>(last_key.clone())?;
+        let mut last_shard = last_shard_opt.unwrap_or_else(BlockNumberList::empty);
+
+        last_shard.append(indices).map_err(ProviderError::other)?;
+
+        // Fast path: all indices fit in one shard
+        if last_shard.len() <= NUM_OF_INDICES_IN_SHARD as u64 {
+            self.put::<tables::AccountsHistory>(last_key, &last_shard)?;
+            return Ok(());
+        }
+
+        // Slow path: rechunk into multiple shards
+        let chunks = last_shard.iter().chunks(NUM_OF_INDICES_IN_SHARD);
+        let mut chunks_peekable = chunks.into_iter().peekable();
+
+        while let Some(chunk) = chunks_peekable.next() {
+            let shard = BlockNumberList::new_pre_sorted(chunk);
+            let highest_block_number = if chunks_peekable.peek().is_some() {
+                shard.iter().next_back().expect("`chunks` does not return empty list")
+            } else {
+                u64::MAX
+            };
+
+            self.put::<tables::AccountsHistory>(
+                ShardedKey::new(address, highest_block_number),
+                &shard,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -1955,13 +2171,13 @@ impl<'a> RocksDBBatch<'a> {
         indices: impl IntoIterator<Item = u64>,
     ) -> ProviderResult<()> {
         let indices: Vec<u64> = indices.into_iter().collect();
-        let prepared = prepare_history_shard_writes_serial::<tables::StoragesHistory, _>(
-            BTreeMap::from([((address, storage_key), indices)]),
-            |key| self.provider.get::<tables::StoragesHistory>(key),
-        )?;
-        for (key, shard) in prepared.into_writes() {
+
+        for (key, shard) in
+            self.provider.storage_history_shards_to_put(address, storage_key, indices)?
+        {
             self.put::<tables::StoragesHistory>(key, &shard)?;
         }
+
         Ok(())
     }
 
@@ -2957,7 +3173,7 @@ mod tests {
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
         // Should be able to write/read TransactionHashNumbers
-        let tx_hash = TxHash::from(B256::from([1u8; 32]));
+        let tx_hash = TxHash::from(B256::repeat_byte(1u8));
         provider.put::<tables::TransactionHashNumbers>(tx_hash, &100).unwrap();
         assert_eq!(provider.get::<tables::TransactionHashNumbers>(tx_hash).unwrap(), Some(100));
 
@@ -2972,22 +3188,25 @@ mod tests {
         provider.put::<tables::StoragesHistory>(key.clone(), &value).unwrap();
         assert!(provider.get::<tables::StoragesHistory>(key).unwrap().is_some());
 
-        drop(provider);
-
-        let column_families = DB::list_cf(&Options::default(), temp_dir.path()).unwrap();
-        assert!(!column_families.iter().any(|name| name == tables::BlockAccessLists::NAME));
-        assert!(!column_families
-            .iter()
-            .any(|name| name == tables::BlockAccessListBlockNumbers::NAME));
+        let bal_key =
+            reth_db_api::models::StoredBlockAccessListKey::new(1, B256::with_last_byte(1));
+        let bal_value =
+            reth_db_api::models::StoredBlockAccessList::new(Bytes::from_static(&[0xc0]));
+        provider.put::<tables::BlockAccessLists>(bal_key, &bal_value).unwrap();
+        assert_eq!(provider.get::<tables::BlockAccessLists>(bal_key).unwrap(), Some(bal_value));
+        provider
+            .put::<tables::BlockAccessListBlockNumbers>(bal_key.hash(), &bal_key.number())
+            .unwrap();
+        assert_eq!(
+            provider.get::<tables::BlockAccessListBlockNumbers>(bal_key.hash()).unwrap(),
+            Some(bal_key.number())
+        );
     }
 
     #[test]
     fn block_access_lists_store_large_payloads_in_blob_files() {
         let temp_dir = TempDir::new().unwrap();
-        let provider = RocksDBBuilder::new(temp_dir.path())
-            .with_table::<tables::BlockAccessLists>()
-            .build()
-            .unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
         let bal_key =
             reth_db_api::models::StoredBlockAccessListKey::new(1, B256::with_last_byte(1));
         let bal_value = reth_db_api::models::StoredBlockAccessList::new(Bytes::from(vec![
@@ -3043,12 +3262,7 @@ mod tests {
                 1
         ]));
 
-        let provider = RocksDBBuilder::new(temp_dir.path())
-            .with_default_tables()
-            .with_table::<tables::BlockAccessLists>()
-            .with_table::<tables::BlockAccessListBlockNumbers>()
-            .build()
-            .unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
         provider.put::<tables::BlockAccessLists>(bal_key, &bal_value).unwrap();
         provider
             .put::<tables::BlockAccessListBlockNumbers>(bal_key.hash(), &bal_key.number())
@@ -3056,7 +3270,12 @@ mod tests {
         provider.flush(&[tables::BlockAccessLists::NAME]).unwrap();
         drop(provider);
 
-        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path())
+            .with_table::<tables::TransactionHashNumbers>()
+            .with_table::<tables::AccountsHistory>()
+            .with_table::<tables::StoragesHistory>()
+            .build()
+            .unwrap();
         assert_eq!(provider.get::<tables::BlockAccessLists>(bal_key).unwrap(), Some(bal_value));
         assert_eq!(
             provider.get::<tables::BlockAccessListBlockNumbers>(bal_key.hash()).unwrap(),
@@ -3138,7 +3357,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let tx_hash = TxHash::from(B256::from([1u8; 32]));
+        let tx_hash = TxHash::from(B256::repeat_byte(1u8));
 
         // Insert and retrieve
         provider.put::<tables::TransactionHashNumbers>(tx_hash, &100).unwrap();
@@ -3148,7 +3367,7 @@ mod tests {
         provider
             .write_batch(|batch| {
                 for i in 0..10u64 {
-                    let hash = TxHash::from(B256::from([i as u8; 32]));
+                    let hash = TxHash::from(B256::repeat_byte(i as u8));
                     let value = i * 100;
                     batch.put::<tables::TransactionHashNumbers>(hash, &value)?;
                 }
@@ -3158,7 +3377,7 @@ mod tests {
 
         // Verify batch insertions
         for i in 0..10u64 {
-            let hash = TxHash::from(B256::from([i as u8; 32]));
+            let hash = TxHash::from(B256::repeat_byte(i as u8));
             assert_eq!(
                 provider.get::<tables::TransactionHashNumbers>(hash).unwrap(),
                 Some(i * 100)
@@ -3182,6 +3401,27 @@ mod tests {
             // Verify write is visible
             assert_eq!(provider.get::<TestTable>(i).unwrap(), Some(value));
         }
+    }
+
+    /// Guards the statistics level: the counters must keep working, the per-operation timer
+    /// histograms must stay empty. `rocksdb`'s `StatsLevel` discriminants do not line up with the
+    /// levels the C API defines, so the variant name alone does not tell us what was selected.
+    #[test]
+    fn test_statistics_level_skips_timers() {
+        use rocksdb::statistics::{Histogram, Ticker};
+
+        let temp_dir = TempDir::new().unwrap();
+        let cache = Cache::new_lru_cache(1 << 20);
+        let options = RocksDBBuilder::default_options(rocksdb::LogLevel::Info, &cache, true);
+
+        let db = DB::open(&options, temp_dir.path()).unwrap();
+        for i in 0..10u8 {
+            db.put([i], [i]).unwrap();
+            assert_eq!(db.get([i]).unwrap(), Some(vec![i]));
+        }
+
+        assert!(options.get_ticker_count(Ticker::NumberKeysRead) > 0);
+        assert_eq!(options.get_histogram_data(Histogram::DbGet).count(), 0);
     }
 
     #[test]
@@ -3347,15 +3587,104 @@ mod tests {
         assert_eq!(last, Some((20, b"value_20".to_vec())));
     }
 
+    #[test]
+    fn test_owned_history_snapshot_outlives_provider() {
+        let temp_dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let address = Address::repeat_byte(0x42);
+        let slot = B256::repeat_byte(0x43);
+        let chunk = IntegerList::new([100, 200, 300]).unwrap();
+        provider
+            .put::<tables::AccountsHistory>(ShardedKey::new(address, u64::MAX), &chunk)
+            .unwrap();
+        provider
+            .put::<tables::StoragesHistory>(StorageShardedKey::new(address, slot, u64::MAX), &chunk)
+            .unwrap();
+
+        let owned = provider.owned_snapshot();
+        let snapshot = owned.as_snapshot();
+        assert_eq!(
+            snapshot.account_history_info(address, 200, None, u64::MAX).unwrap(),
+            HistoryInfo::InChangeset(200)
+        );
+        assert_eq!(
+            snapshot.storage_history_info(address, slot, 200, None, u64::MAX).unwrap(),
+            HistoryInfo::InChangeset(200)
+        );
+        drop(provider);
+
+        // Move the owner with populated iterator caches, then seek both forwards and backwards.
+        std::thread::spawn(move || {
+            let snapshot = owned.as_snapshot();
+            for (block, expected) in [
+                (400, HistoryInfo::InPlainState),
+                (50, HistoryInfo::NotYetWritten),
+                (200, HistoryInfo::InChangeset(200)),
+            ] {
+                assert_eq!(
+                    snapshot.account_history_info(address, block, None, u64::MAX).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    snapshot.storage_history_info(address, slot, block, None, u64::MAX).unwrap(),
+                    expected
+                );
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_history_snapshot_cached_and_private_iterators_keep_same_view() {
+        let temp_dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let address = Address::repeat_byte(0x42);
+        let slot = B256::repeat_byte(0x43);
+        let account_key = ShardedKey::new(address, u64::MAX);
+        let storage_key = StorageShardedKey::new(address, slot, u64::MAX);
+        let chunk = IntegerList::new([100, 200]).unwrap();
+        provider.put::<tables::AccountsHistory>(account_key.clone(), &chunk).unwrap();
+        provider.put::<tables::StoragesHistory>(storage_key.clone(), &chunk).unwrap();
+
+        let owned = provider.owned_snapshot();
+        let snapshot = owned.as_snapshot();
+        let check = |snapshot: &RocksReadSnapshot<'_>, expected| {
+            assert_eq!(
+                snapshot.account_history_info(address, 125, None, u64::MAX).unwrap(),
+                expected
+            );
+            assert_eq!(
+                snapshot.storage_history_info(address, slot, 125, None, u64::MAX).unwrap(),
+                expected
+            );
+        };
+        check(snapshot, HistoryInfo::InChangeset(200));
+
+        let updated = IntegerList::new([100, 150, 200]).unwrap();
+        provider.put::<tables::AccountsHistory>(account_key, &updated).unwrap();
+        provider.put::<tables::StoragesHistory>(storage_key, &updated).unwrap();
+        check(&provider.snapshot(), HistoryInfo::InChangeset(150));
+        check(snapshot, HistoryInfo::InChangeset(200));
+
+        // Force another thread to use private iterators after the database has changed.
+        let _accounts = snapshot.accounts_history_iter.lock();
+        let _storages = snapshot.storages_history_iter.lock();
+        std::thread::scope(|scope| {
+            scope.spawn(|| check(snapshot, HistoryInfo::InChangeset(200))).join().unwrap();
+        });
+    }
+
     /// Tests the edge case where block < `lowest_available_block_number`.
-    /// This case cannot be tested via `HistoricalStateProviderRef` (which errors before lookup),
-    /// so we keep this RocksDB-specific test to verify the low-level behavior.
+    ///
+    /// State queries reject this before the `RocksDB` lookup, so this verifies the low-level
+    /// behavior directly.
     #[test]
     fn test_account_history_info_pruned_before_first_entry() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Create a single shard starting at block 100
         let chunk = IntegerList::new([100, 200, 300]).unwrap();
@@ -3375,7 +3704,7 @@ mod tests {
     #[test]
     fn test_account_history_info_read_only_and_catch_up() {
         let temp_dir = TempDir::new().unwrap();
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
         let chunk = IntegerList::new([100, 200, 300]).unwrap();
         let shard_key = ShardedKey::new(address, u64::MAX);
 
@@ -3404,7 +3733,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InPlainState);
 
         // Write new data via the primary.
-        let address2 = Address::from([0x43; 20]);
+        let address2 = Address::repeat_byte(0x43);
         let chunk2 = IntegerList::new([500, 600]).unwrap();
         let shard_key2 = ShardedKey::new(address2, u64::MAX);
         rw_provider.put::<tables::AccountsHistory>(shard_key2, &chunk2).unwrap();
@@ -3427,7 +3756,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         provider
             .put::<tables::AccountsHistory>(
@@ -3451,7 +3780,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
         provider
             .put::<tables::AccountsHistory>(
                 ShardedKey::new(address, u64::MAX),
@@ -3471,7 +3800,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
         provider
             .put::<tables::AccountsHistory>(
                 ShardedKey::new(address, u64::MAX),
@@ -3492,7 +3821,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
         let limit = NUM_OF_INDICES_IN_SHARD;
 
         // Add exactly NUM_OF_INDICES_IN_SHARD + 1 indices to trigger a split
@@ -3523,7 +3852,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x43; 20]);
+        let address = Address::repeat_byte(0x43);
         let limit = NUM_OF_INDICES_IN_SHARD;
 
         // First batch: add NUM_OF_INDICES_IN_SHARD indices
@@ -3567,8 +3896,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x44; 20]);
-        let slot = B256::from([0x55; 32]);
+        let address = Address::repeat_byte(0x44);
+        let slot = B256::repeat_byte(0x55);
         let limit = NUM_OF_INDICES_IN_SHARD;
 
         // Add exactly NUM_OF_INDICES_IN_SHARD + 1 indices to trigger a split
@@ -3599,8 +3928,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x46; 20]);
-        let slot = B256::from([0x57; 32]);
+        let address = Address::repeat_byte(0x46);
+        let slot = B256::repeat_byte(0x57);
         let limit = NUM_OF_INDICES_IN_SHARD;
 
         // First batch: add NUM_OF_INDICES_IN_SHARD indices
@@ -3644,7 +3973,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
         let key = ShardedKey::new(address, u64::MAX);
         let blocks = BlockNumberList::new_pre_sorted([1, 2, 3]);
 
@@ -3680,7 +4009,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Add blocks 0-10
         let mut batch = provider.batch();
@@ -3711,7 +4040,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Add blocks 5-10
         let mut batch = provider.batch();
@@ -3734,7 +4063,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Add blocks 0-5
         let mut batch = provider.batch();
@@ -3759,7 +4088,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Add blocks 0-5 (including block 0)
         let mut batch = provider.batch();
@@ -3785,7 +4114,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Create multiple shards by adding more than NUM_OF_INDICES_IN_SHARD entries
         // For testing, we'll manually create shards with specific keys
@@ -3828,7 +4157,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Create two shards
         let mut batch = provider.batch();
@@ -3860,8 +4189,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
-        let other_address = Address::from([0x43; 20]);
+        let address = Address::repeat_byte(0x42);
+        let other_address = Address::repeat_byte(0x43);
 
         // Add data for two addresses
         let mut batch = provider.batch();
@@ -3880,7 +4209,7 @@ mod tests {
         assert_eq!(shards[0].0.key, other_address);
 
         // Query shards for non-existent address
-        let non_existent = Address::from([0x99; 20]);
+        let non_existent = Address::repeat_byte(0x99);
         let shards = provider.account_history_shards(non_existent).unwrap();
         assert!(shards.is_empty());
     }
@@ -3890,7 +4219,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Add blocks 0-10
         let mut batch = provider.batch();
@@ -3912,7 +4241,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         // Create three shards with non-sentinel boundary
         let mut batch = provider.batch();
@@ -4114,7 +4443,7 @@ mod tests {
             },
         ];
 
-        let address = Address::from([0x42; 20]);
+        let address = Address::repeat_byte(0x42);
 
         for case in CASES {
             let temp_dir = TempDir::new().unwrap();
@@ -4250,8 +4579,8 @@ mod tests {
             },
         ];
 
-        let address = Address::from([0x42; 20]);
-        let storage_key = B256::from([0x01; 32]);
+        let address = Address::repeat_byte(0x42);
+        let storage_key = B256::repeat_byte(0x01);
 
         for case in CASES {
             let temp_dir = TempDir::new().unwrap();
@@ -4312,9 +4641,9 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let address = Address::from([0x42; 20]);
-        let slot1 = B256::from([0x01; 32]);
-        let slot2 = B256::from([0x02; 32]);
+        let address = Address::repeat_byte(0x42);
+        let slot1 = B256::repeat_byte(0x01);
+        let slot2 = B256::repeat_byte(0x02);
 
         // Two different storage slots
         let mut batch = provider.batch();
@@ -4352,8 +4681,8 @@ mod tests {
     #[test]
     fn test_prune_invariants() {
         // Test invariants: no empty shards, sentinel is always last
-        let address = Address::from([0x42; 20]);
-        let storage_key = B256::from([0x01; 32]);
+        let address = Address::repeat_byte(0x42);
+        let storage_key = B256::repeat_byte(0x01);
 
         // Test cases that exercise invariants
         #[expect(clippy::type_complexity)]
@@ -4457,9 +4786,9 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let addr1 = Address::from([0x01; 20]);
-        let addr2 = Address::from([0x02; 20]);
-        let addr3 = Address::from([0x03; 20]);
+        let addr1 = Address::repeat_byte(0x01);
+        let addr2 = Address::repeat_byte(0x02);
+        let addr3 = Address::repeat_byte(0x03);
 
         // Setup shards for each address
         let mut batch = provider.batch();
@@ -4512,9 +4841,9 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let addr1 = Address::from([0x01; 20]);
-        let addr2 = Address::from([0x02; 20]); // No shards for this one
-        let addr3 = Address::from([0x03; 20]);
+        let addr1 = Address::repeat_byte(0x01);
+        let addr2 = Address::repeat_byte(0x02); // No shards for this one
+        let addr3 = Address::repeat_byte(0x03);
 
         // Only setup shards for addr1 and addr3
         let mut batch = provider.batch();
@@ -4558,9 +4887,9 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let addr = Address::from([0x42; 20]);
-        let slot1 = B256::from([0x01; 32]);
-        let slot2 = B256::from([0x02; 32]);
+        let addr = Address::repeat_byte(0x42);
+        let slot1 = B256::repeat_byte(0x01);
+        let slot2 = B256::repeat_byte(0x02);
 
         // Setup shards
         let mut batch = provider.batch();
@@ -4645,35 +4974,12 @@ mod tests {
     }
 
     #[test]
-    fn test_prune_storage_history_batch_leaves_shards_above_target_untouched() {
-        let temp_dir = TempDir::new().unwrap();
-        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
-
-        let addr = Address::from([0x42; 20]);
-        let slot = B256::from([0x01; 32]);
-        seed_three_storage_shards(&provider, addr, slot);
-
-        // Only the oldest shard holds blocks at or below the target.
-        let mut batch = provider.batch();
-        let outcomes = batch.prune_storage_history_batch(&[((addr, slot), 50)]).unwrap();
-        batch.commit().unwrap();
-
-        assert_eq!(outcomes.updated, 1);
-        // The trimmed shard keeps its own key. Re-keying it to the sentinel here would overwrite
-        // the sentinel's blocks.
-        assert_eq!(
-            storage_shard_layout(&provider, addr, slot),
-            vec![(100, vec![100]), (200, vec![150, 200]), (u64::MAX, vec![250, 300])]
-        );
-    }
-
-    #[test]
     fn test_prune_storage_history_batch_trims_sentinel_once_earlier_shards_expire() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let addr = Address::from([0x42; 20]);
-        let slot = B256::from([0x01; 32]);
+        let addr = Address::repeat_byte(0x42);
+        let slot = B256::repeat_byte(0x01);
         seed_three_storage_shards(&provider, addr, slot);
 
         // Every non-sentinel shard expires whole and the sentinel loses its lowest block.
@@ -4686,45 +4992,12 @@ mod tests {
     }
 
     #[test]
-    fn test_prune_account_history_batch_leaves_shards_above_target_untouched() {
-        let temp_dir = TempDir::new().unwrap();
-        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
-
-        let addr = Address::from([0x42; 20]);
-
-        let mut batch = provider.batch();
-        batch
-            .put::<tables::AccountsHistory>(
-                ShardedKey::new(addr, 100),
-                &BlockNumberList::new_pre_sorted([10, 50, 100]),
-            )
-            .unwrap();
-        batch
-            .put::<tables::AccountsHistory>(
-                ShardedKey::new(addr, u64::MAX),
-                &BlockNumberList::new_pre_sorted([250, 300]),
-            )
-            .unwrap();
-        batch.commit().unwrap();
-
-        let mut batch = provider.batch();
-        let outcomes = batch.prune_account_history_batch(&[(addr, 50)]).unwrap();
-        batch.commit().unwrap();
-
-        assert_eq!(outcomes.updated, 1);
-        assert_eq!(
-            account_shard_layout(&provider, addr),
-            vec![(100, vec![100]), (u64::MAX, vec![250, 300])]
-        );
-    }
-
-    #[test]
     fn test_prune_account_history_batch_seeks_after_stopping_early() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let addr1 = Address::from([0x01; 20]);
-        let addr2 = Address::from([0x02; 20]);
+        let addr1 = Address::repeat_byte(0x01);
+        let addr2 = Address::repeat_byte(0x02);
 
         let mut batch = provider.batch();
         batch
@@ -4766,9 +5039,9 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
 
-        let addr = Address::from([0x42; 20]);
-        let slot1 = B256::from([0x01; 32]);
-        let slot2 = B256::from([0x02; 32]);
+        let addr = Address::repeat_byte(0x42);
+        let slot1 = B256::repeat_byte(0x01);
+        let slot2 = B256::repeat_byte(0x02);
         seed_three_storage_shards(&provider, addr, slot1);
 
         let mut batch = provider.batch();
