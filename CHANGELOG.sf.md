@@ -14,6 +14,14 @@ depends on. It moves the base from reth 2.2.0 to reth 2.8.0, with revm 43 and al
 
 ### Changed
 
+- The Firehose crate is aligned with the `reth-v2.8.0-fh3.1` tag of the L1 fork (`crates/firehose`,
+  its tests, the live engine hooks), with the BSC behavior (chain tracing config, tracing
+  suspension, deferred system transaction handling, recorded precompile writes, blob fee credited
+  to the fee recipient, zero base fee reported as nil, canonical block size) re-applied on top.
+  This brings the L1 tracer fixes made since reth 2.2: SELFDESTRUCT and refund reporting, native
+  precompile state changes, keccak preimage limits and the tracer-order fixes. EVM configs used
+  with the engine must implement `reth_firehose::FirehoseLiveHooks`; `FirehoseEvmConfig` already
+  does.
 - The live engine path follows the reth 2.8 block validation flow. While the Firehose tracer is
   active, blocks carrying a block access list run sequentially instead of on the parallel BAL path,
   and prewarmed transaction results are never committed in place of execution, so the tracer sees
