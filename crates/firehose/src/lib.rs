@@ -4,8 +4,6 @@
 
 /// Block-level drop guard that manages the Firehose tracer lifecycle across validation.
 pub mod block_tracer;
-
-pub mod chain_tracing;
 /// Executor module with Firehose-aware block executors and EVM configs.
 pub mod executor;
 /// Resolves which finalized block a Firehose block event may advertise.
@@ -16,24 +14,19 @@ pub mod init;
 pub mod inspector;
 /// Mapper module for transforming blockchain data.
 pub mod mapper;
-/// Live record of the state changes a stateful precompile makes, for geth-ordered traces.
-pub mod precompile_effects;
 /// Prelude module with common imports and utilities.
 pub mod prelude;
 
 pub use block_tracer::{FirehoseBlockTracer, GlobalTracerGuard};
-pub use chain_tracing::{
-    add_block_log_offset, chain_tracing_config, set_chain_tracing_config, suspend_tracing,
-    with_active_tracer, ChainTracingConfig, TracingSuspensionGuard,
-};
 pub use executor::{
-    run_wrapped_block, ChainHooks, FirehoseBlockExecutor, FirehoseEvmConfig,
-    FirehoseWrappedExecutor, NoChainHooks, NoPostTxExtras, NoPreTxAdjust, PostTxExtras,
-    PreTxAdjust,
+    run_wrapped_block, take_traced_block_access_list, ChainHooks, FirehoseBlockExecutor,
+    FirehoseEvmConfig, FirehoseLiveHooks, FirehoseWrappedExecutor, LiveTracedEvm, NoChainHooks,
+    NoPostTxExtras, NoPreTxAdjust, PostTxExtras, PreTxAdjust,
 };
-pub use finality::{finalized_ref_for_block, finalized_ref_for_canonical_block};
+pub use finality::finalized_ref_for_block;
 pub use firehose_tracer::types::FinalizedBlockRef;
 pub use init::{emit_genesis_block_on_empty_chain, init_blockchain};
+pub use inspector::{FramelessTx, PostTxGasAccounting};
 
 use std::{
     io::Write,

@@ -507,6 +507,7 @@ where
         V: PayloadValidator<T, Block = N::Block> + Clone,
         Evm: ConfigureEngineEvm<T::ExecutionData, Primitives = N>,
         TxTy<N>: reth_firehose::mapper::SignatureFields,
+        Evm: reth_firehose::FirehoseLiveHooks,
     {
         let parent_hash = input.parent_hash();
         let _txpool_pause = self.txpool_prewarm.as_ref().map(txpool_prewarm::Handle::pause);
@@ -1303,6 +1304,7 @@ where
         T: PayloadTypes<BuiltPayload: BuiltPayload<Primitives = N>>,
         Evm: ConfigureEngineEvm<T::ExecutionData, Primitives = N>,
         TxTy<N>: reth_firehose::mapper::SignatureFields,
+        Evm: reth_firehose::FirehoseLiveHooks,
     {
         debug!(target: "engine::tree::payload_validator", "Executing block (with Firehose tracing)");
 
@@ -1329,12 +1331,17 @@ where
             (spec_id, inner)
         };
 
-        // Firehose-specific: wrap the inner executor so EIP-4895 withdrawal balance changes and
-        // system-call boundaries are emitted as tracer events.
+        // Firehose-specific: wrap the inner executor so EIP-4895 withdrawal balance changes,
+        // system-call boundaries and the chain's own per-transaction hooks are emitted as tracer
+        // events.
         let withdrawals =
             input.withdrawals().map(|w| alloy_eips::eip4895::Withdrawals::new(w.to_vec()));
-        let mut executor =
-            reth_firehose::executor::FirehoseWrappedExecutor::new(inner_executor, withdrawals);
+        let mut executor = reth_firehose::executor::FirehoseWrappedExecutor::with_hooks(
+            inner_executor,
+            withdrawals,
+            <Evm as reth_firehose::FirehoseLiveHooks>::PreTxAdjust::default(),
+            <Evm as reth_firehose::FirehoseLiveHooks>::PostTxExtras::default(),
+        );
 
         if !self.config.precompile_cache_disabled() {
             let _span = debug_span!(target: "engine::tree", "setup_precompile_cache").entered();
@@ -2186,6 +2193,7 @@ where
     Evm: ConfigureEngineEvm<Types::ExecutionData, Primitives = N> + 'static,
     Types: PayloadTypes<BuiltPayload: BuiltPayload<Primitives = N>>,
     TxTy<N>: reth_firehose::mapper::SignatureFields,
+    Evm: reth_firehose::FirehoseLiveHooks,
 {
     fn validate_payload_attributes_against_header(
         &self,

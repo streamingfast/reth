@@ -140,6 +140,7 @@ asm-keccak = [
     "reth-provider/asm-keccak",
     "reth-node-builder/asm-keccak",
     "reth-rpc/asm-keccak",
+    "alloy-evm/asm-keccak",
 ]
 keccak-cache-global = [
     "reth-node-core/keccak-cache-global",

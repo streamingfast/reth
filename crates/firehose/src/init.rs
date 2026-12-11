@@ -14,12 +14,6 @@ where
     <<P::Block as reth_primitives_traits::Block>::Body as reth_primitives_traits::BlockBody>::OmmerHeader:
         BlockHeader + alloy_primitives::Sealable,
 {
-    // Kill-switch (FIREHOSE_DISABLED): the tracer was never initialized, so emit nothing.
-    if !crate::is_tracer_initialized() {
-        info!(target: "firehose", "tracer not initialized; skipping FIRE INIT and genesis");
-        return Ok(());
-    }
-
     let chain_spec = provider.chain_spec();
     crate::tracer().on_blockchain_init(
         "reth",

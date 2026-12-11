@@ -10,6 +10,7 @@ use alloy_consensus::{
 };
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, Bytes, Sealable, B256, U256};
+use alloy_rlp::Encodable;
 use firehose_tracer::types::{
     AccessTuple, BlockData, GenesisAlloc, SetCodeAuthorization, TxEvent, UncleData, WithdrawalData,
 };
@@ -71,23 +72,9 @@ where
         extra: header.extra_data().clone(),
         mix_digest: header.mix_hash().unwrap_or_default(),
         nonce: header.nonce().map(|n| u64::from_be_bytes(n.into())).unwrap_or_default(),
-        // BSC reports a `Some(0)` header base fee as nil to match the geth reference; see
-        // `ChainTracingConfig::treat_zero_base_fee_as_absent`. This omits the header field and
-        // makes dynamic-fee `gas_price` resolve to the fee cap rather than the tip.
-        base_fee: match header.base_fee_per_gas() {
-            Some(0)
-                if crate::chain_tracing::chain_tracing_config()
-                    .is_some_and(|c| c.treat_zero_base_fee_as_absent) =>
-            {
-                None
-            }
-            other => other.map(U256::from),
-        },
+        base_fee: header.base_fee_per_gas().map(U256::from),
         // RLP-encoded length of the sealed block.
-        // `rlp_length()` is the canonical block size (`Block::rlp_length`), which chains define to
-        // exclude data that is not part of the canonical block — on BSC that is blob sidecars,
-        // matching geth's `size`. `length()` (the RLP encode length) would include them.
-        size: block.rlp_length() as u64,
+        size: block.length() as u64,
         uncles: map_uncles(block),
         withdrawals: map_withdrawals(block),
         withdrawals_root: header.withdrawals_root(),
@@ -96,10 +83,11 @@ where
         parent_beacon_root: header.parent_beacon_block_root(),
         requests_hash: header.requests_hash(),
         tx_dependency: None,
-        // EIP-7843: Amsterdam slot number — not yet exposed by reth Header trait
-        slot_number: None,
-        // EIP-7928: Amsterdam block access list, not active on this chain
-        block_access_list_hash: None,
+        slot_number: header.slot_number(),
+        block_access_list_hash: header.block_access_list_hash(),
+        // Only known after this node has executed the block; patched in post-execution via
+        // `Tracer::block_mut` (see `payload_validator.rs` for the live path, `executor.rs`'s
+        // `run_wrapped_block` for pipeline/backfill).
         block_access_list_rlp: None,
     }
 }
