@@ -4,7 +4,7 @@
 
 /// Block-level drop guard that manages the Firehose tracer lifecycle across validation.
 pub mod block_tracer;
-
+/// Chain-specific tracing overrides and the thread-local active-tracer handle.
 pub mod chain_tracing;
 /// Executor module with Firehose-aware block executors and EVM configs.
 pub mod executor;

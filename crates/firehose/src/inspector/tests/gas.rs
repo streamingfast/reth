@@ -124,7 +124,10 @@ fn fee_changes(
         .iter()
         .filter_map(|change| {
             let reason = Reason::try_from(change.reason).ok()?;
-            matches!(reason, Reason::GasRefund | Reason::RewardTransactionFee).then(|| {
+            matches!(
+                reason,
+                Reason::GasRefund | Reason::RewardTransactionFee | Reason::RewardBlobFee
+            ).then(|| {
                 (
                     Address::from_slice(&change.address),
                     reason,
@@ -162,6 +165,7 @@ fn gas_accounting_extra_reward_is_one_change() {
         refund_gas_price: 10,
         reward_gas_price: 10,
         extra_reward: U256::from(7u64),
+        blob_fee_reward: U256::ZERO,
     };
     let block = drive_gas_accounting(100, 60, accounting);
     assert_eq!(
@@ -254,5 +258,27 @@ fn call_gas_consumed_excludes_state_gas_returned_on_revert() {
         root + intrinsic,
         tx,
         "the reverted store's state gas is reported as consumed but the receipt gave it back"
+    );
+}
+
+/// A chain that credits the EIP-4844 blob fee to the beneficiary (BSC) reports it in its own
+/// `RewardBlobFee` change, right after the `RewardTransactionFee` one and starting from the
+/// balance that change left.
+#[test]
+fn gas_accounting_blob_fee_is_its_own_change() {
+    use pb::sf::ethereum::r#type::v2::balance_change::Reason;
+
+    let accounting = PostTxGasAccounting {
+        blob_fee_reward: U256::from(11u64),
+        ..PostTxGasAccounting::ethereum(10, 0)
+    };
+    let block = drive_gas_accounting(100, 60, accounting);
+    assert_eq!(
+        fee_changes(&block),
+        vec![
+            (SENDER, Reason::GasRefund, U256::from(1_000_000u64), U256::from(1_000_400u64)),
+            (COINBASE, Reason::RewardTransactionFee, U256::from(50u64), U256::from(650u64)),
+            (COINBASE, Reason::RewardBlobFee, U256::from(650u64), U256::from(661u64)),
+        ]
     );
 }

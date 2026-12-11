@@ -165,6 +165,7 @@ fn drive_recorded_precompile_call(revert: bool) -> Vec<u8> {
             memory_offset: 0..0,
             was_precompile_called: true,
             precompile_call_logs: Vec::new(),
+            charged_new_account_state_gas: false,
         };
         insp.call_end(&mut ctx, &inputs, &mut outcome);
 
