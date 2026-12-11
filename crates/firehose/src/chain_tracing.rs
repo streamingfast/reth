@@ -181,7 +181,13 @@ pub(crate) fn clear_active_tracer() {
 /// thread: chain executor code calls this between EVM operations, never from inside an
 /// inspector callback. The `ACTIVE_TRACER_BORROWED` flag turns any accidental re-entrant use
 /// into a clean `None` instead of aliasing UB.
+///
+/// Also returns `None` while [`suspend_tracing`] is in effect on this thread, so code that
+/// re-executes a block outside the traced execution (an invalid-block hook) emits nothing.
 pub fn with_active_tracer<R>(f: impl FnOnce(&mut firehose_tracer::Tracer) -> R) -> Option<R> {
+    if is_tracing_suspended() {
+        return None;
+    }
     let ptr = ACTIVE_TRACER.with(|slot| slot.get())?;
     let already_borrowed = ACTIVE_TRACER_BORROWED.with(|b| b.replace(true));
     if already_borrowed {
@@ -194,4 +200,35 @@ pub fn with_active_tracer<R>(f: impl FnOnce(&mut firehose_tracer::Tracer) -> R) 
     let result = f(unsafe { &mut *ptr.as_ptr() });
     ACTIVE_TRACER_BORROWED.with(|b| b.set(false));
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_tracer_is_unreachable_while_tracing_is_suspended() {
+        let (mut tracer, _buffer) = firehose_tracer::Tracer::with_buffer(
+            firehose_tracer::config::Config::default(),
+            firehose_tracer::config::ChainConfig {
+                chain_id: 1,
+                shanghai_time: None,
+                cancun_time: None,
+                prague_time: None,
+                verkle_time: None,
+            },
+            "test",
+            "0",
+        );
+        set_active_tracer(&mut tracer);
+
+        assert_eq!(with_active_tracer(|_| ()), Some(()));
+        {
+            let _suspend = suspend_tracing();
+            assert_eq!(with_active_tracer(|_| ()), None);
+        }
+        assert_eq!(with_active_tracer(|_| ()), Some(()));
+
+        clear_active_tracer();
+    }
 }

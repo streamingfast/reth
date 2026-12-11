@@ -7,6 +7,40 @@ This changelog covers Firehose-specific changes only. For upstream changes, see 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## bnb-v1.0.0-fh3.1
+
+Merged bnb-chain/reth `v1.0.0` (`9956dbbd`), the reth release that bnb-chain/reth-bsc `v1.0.0`
+depends on. It moves the base from reth 2.2.0 to reth 2.8.0, with revm 43 and alloy-evm 0.39.
+
+### Changed
+
+- The Firehose crate is aligned with the `reth-v2.8.0-fh3.1` tag of the L1 fork (`crates/firehose`,
+  its tests, the live engine hooks), with the BSC behavior (chain tracing config, tracing
+  suspension, deferred system transaction handling, recorded precompile writes, blob fee credited
+  to the fee recipient, zero base fee reported as nil, canonical block size) re-applied on top.
+  This brings the L1 tracer fixes made since reth 2.2: SELFDESTRUCT and refund reporting, native
+  precompile state changes, keccak preimage limits and the tracer-order fixes. EVM configs used
+  with the engine must implement `reth_firehose::FirehoseLiveHooks`; `FirehoseEvmConfig` already
+  does.
+- The live engine path follows the reth 2.8 block validation flow. While the Firehose tracer is
+  active, blocks carrying a block access list run sequentially instead of on the parallel BAL path,
+  and prewarmed transaction results are never committed in place of execution, so the tracer sees
+  every transaction in block order. Receipts that BSC appends in `finish()` are still streamed to
+  the receipt-root task.
+- The `alloy-evm` patch moves to `streamingfast/evm` `v0.39.0-sf`, pinned by commit.
+- Code change events now carry the previous code and code hash that revm 43 records, instead of
+  always reporting empty code as the previous value.
+- System calls made through alloy-evm's system caller (EIP-2935 parent block hash, EIP-4788
+  beacon root) report the gas limit revm 43 gives them, 31,566,720 instead of 30,000,000, in their
+  Firehose call's `gas_limit`. reth-bsc makes its EIP-2935 call with its own 30,000,000 limit, so
+  BSC blocks are unchanged.
+
+### Fixed
+
+- Keep the invalid-block hook from reaching the Firehose tracer when it re-executes a rejected
+  block on the engine thread. BSC system transactions replayed by the hook pushed events into the
+  block tracer that was still active for the rejected block.
+
 ## bnb-v0.1.4-fh3.1-1
 
 ### Fixed
