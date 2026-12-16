@@ -7,6 +7,18 @@ This changelog covers Firehose-specific changes only. For upstream reth changes,
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## reth-v2.12.1-fh3.1-1
+
+### Added
+
+- Chain-agnostic Firehose hooks for embedders such as Morph, all defaulting to today's behavior:
+  `SignatureFields::firehose_tx_type` and `populate_tx_event`; `adjust_block_data` on
+  `FirehoseLiveHooks` and `ChainHooks`, plus `emit_genesis_block_on_empty_chain_with_adjust`;
+  `PostTxExtras::gas_accounting_for_tx`, `emit_post_tx_extras_for_tx` and `capture_receipt_extras`;
+  `PreTxAdjust::install_inspector`; and `FirehoseInspector::wrap_in_root_call`, which nests a
+  transaction's EVM frames under the explicit synthetic `WrapperRootCall`. Requires `firehose-tracer` 5.8.1, which
+  adds the Morph block, transaction and receipt fields and `ReceiptData::wrapped_main_call_index`.
+
 ## reth-v2.12.1-fh3.1
 
 ### Changed
@@ -17,17 +29,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   this release before then. Mainnet and Sepolia schedules do not change. v2.12.1 updates
   `serde_json` to 1.0.157 for RUSTSEC-2026-0649.
 - The Firehose image builds with Rust 1.100, the minimum version reth v2.12.0 supports.
-
-### Added
-
-- Chain-agnostic Firehose hooks for embedders such as Morph, all defaulting to today's behavior:
-  `SignatureFields::firehose_tx_type` and `populate_tx_event`; `adjust_block_data` on
-  `FirehoseLiveHooks` and `ChainHooks`, plus `emit_genesis_block_on_empty_chain_with_adjust`;
-  `PostTxExtras::gas_accounting_for_tx`, `emit_post_tx_extras_for_tx` and `capture_receipt_extras`;
-  `PreTxAdjust::install_inspector`; and `FirehoseInspector::wrap_in_root_call`, which nests a
-  transaction's EVM frames under a synthetic root call. Requires a `firehose-tracer` carrying the
-  Morph block, transaction and receipt fields
-  ([evm-firehose-tracer-rs#47](https://github.com/streamingfast/evm-firehose-tracer-rs/pull/47)).
 
 ### Fixed
 

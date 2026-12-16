@@ -3,13 +3,19 @@
 //! [`FirehoseInspector::wrap_in_root_call`].
 
 use super::support::*;
-use crate::{inspector::*, PreTxAdjust};
+use crate::{inspector::*, PostTxExtras, PreTxAdjust, ReceiptAdjust};
 use evm2::SpecId;
-use firehose_tracer::pb;
+use firehose_tracer::{pb, types::TxType};
 
 const GAS_PRICE: u128 = 10;
 
 const SENDER_BALANCE: u64 = 1_000_000_000;
+
+/// Contract reverting with 32 bytes of return data, the last byte being `0x2a`.
+const REVERTER: Address = Address::repeat_byte(0xdd);
+
+/// `PUSH1 0x2a PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 REVERT`.
+const REVERT_WITH_DATA: [u8; 10] = [0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xfd];
 
 /// [`PreTxAdjust`] nesting every transaction under a wrapper root call.
 struct WrapperRoot;
@@ -26,9 +32,48 @@ impl<E: reth_evm::Evm> PreTxAdjust<E> for WrapperRoot {
     }
 }
 
+/// [`PostTxExtras`] telling the tracer which call executed the transaction, as a chain does when
+/// its transactions wrap more than one EVM frame, through
+/// `ReceiptData::wrapped_main_call_index`.
+struct WrappedMainCall(Option<u32>);
+
+impl<E: reth_evm::Evm> PostTxExtras<E> for WrappedMainCall {
+    fn emit_post_tx_extras<G: DerefMut<Target = firehose_tracer::Tracer>>(
+        &self,
+        _evm: &mut E,
+        _inspector: &FirehoseInspector<G>,
+        _gas_used: u64,
+        _base_fee: u64,
+    ) {
+    }
+
+    fn capture_receipt_extras(
+        &self,
+        _evm: &mut E,
+        _tx_type: TxType,
+        _tx_result: &evm2::TxResult<E::EvmTypes>,
+    ) -> Option<ReceiptAdjust> {
+        let index = self.0?;
+        Some(Box::new(move |receipt| receipt.wrapped_main_call_index = Some(index)))
+    }
+}
+
 fn run(spec: SpecId, wrapped: bool, txs: &[DriveTx]) -> pb::sf::ethereum::r#type::v2::Block {
-    let accounts = [(SENDER, balance_account(SENDER_BALANCE))];
-    let driver = BlockDriver::new(spec, &accounts);
+    run_with_main_call(spec, wrapped, None, txs)
+}
+
+fn run_with_main_call(
+    spec: SpecId,
+    wrapped: bool,
+    main_call_index: Option<u32>,
+    txs: &[DriveTx],
+) -> pb::sf::ethereum::r#type::v2::Block {
+    let accounts = [
+        (SENDER, balance_account(SENDER_BALANCE)),
+        (REVERTER, code_account(&REVERT_WITH_DATA, 0)),
+    ];
+    let driver =
+        BlockDriver::new(spec, &accounts).with_post_tx_extras(WrappedMainCall(main_call_index));
     if wrapped {
         driver.with_pre_tx_adjust(WrapperRoot).run(txs)
     } else {
@@ -114,4 +159,34 @@ fn frameless_root_call_nests_under_the_wrapper_root() {
     assert!(wrapped.calls[1].status_failed, "the frameless inner call runs out of gas");
     assert_eq!(wrapped.gas_used, plain.gas_used);
     assert_eq!(state_changes(wrapped), state_changes(plain));
+}
+
+/// The transaction's status and return data come from the call that executed it. The wrapper root
+/// never reverts, so a chain whose transactions are wrapped reports the main call through
+/// `ReceiptData::wrapped_main_call_index`. Without it the tracer reads the wrapper, and a
+/// reverted transaction loses its revert status and data.
+#[test]
+fn status_and_return_data_come_from_the_wrapped_main_call() {
+    let tx = [DriveTx::call(REVERTER, 0).with_gas_price(GAS_PRICE)];
+    let plain = run(SpecId::PRAGUE, false, &tx);
+    let unreported = run(SpecId::PRAGUE, true, &tx);
+    // The wrapper is call #1 and the EVM's root frame, which the transaction runs, call #2.
+    let reported = run_with_main_call(SpecId::PRAGUE, true, Some(2), &tx);
+    let (plain, unreported, reported) = (
+        &plain.transaction_traces[0],
+        &unreported.transaction_traces[0],
+        &reported.transaction_traces[0],
+    );
+
+    let reverted = pb::sf::ethereum::r#type::v2::TransactionTraceStatus::Reverted as i32;
+    assert_eq!(plain.status, reverted);
+    assert_eq!(plain.return_data.len(), 32);
+
+    assert_eq!(reported.status, plain.status);
+    assert_eq!(reported.return_data, plain.return_data);
+    assert!(!reported.calls[0].status_reverted, "the synthetic wrapper root is never reverted");
+    assert!(reported.calls[1].status_reverted);
+
+    assert_ne!(unreported.status, reverted, "the wrapper's status is read without the index");
+    assert!(unreported.return_data.is_empty());
 }
