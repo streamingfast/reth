@@ -133,7 +133,8 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     }
 
     /// Captures chain-specific receipt fields from the executed `tx_result` (e.g. Morph's
-    /// `MorphTrxOutput`) to adjust the [`ReceiptData`] with before `on_tx_end` / `on_tx_end_detached`.
+    /// `MorphTrxOutput`) to adjust the [`ReceiptData`] with before `on_tx_end` /
+    /// `on_tx_end_detached`.
     ///
     /// Returns `None` when the transaction carries no chain-specific receipt extras.
     fn capture_receipt_extras(

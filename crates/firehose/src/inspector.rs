@@ -251,7 +251,8 @@ pub struct WrapperRootCall {
 
 impl WrapperRootCall {
     /// Builds a synthetic `CALL` wrapper root from `tx_event` (`caller = from`, `address =
-    /// to.unwrap_or_else(|| from.create(nonce))`, `input = tx_event.input`, `gas_limit = tx_event.gas`).
+    /// to.unwrap_or_else(|| from.create(nonce))`, `input = tx_event.input`, `gas_limit =
+    /// tx_event.gas`).
     pub fn from_tx_event(tx_event: &firehose_tracer::types::TxEvent) -> Self {
         Self {
             caller: tx_event.from,
@@ -311,7 +312,8 @@ impl<G: DerefMut<Target = firehose_tracer::Tracer>> FirehoseInspector<G> {
     /// Explicit header fields are required because on multi-frame transactions (such as Morph
     /// Call-Mode ERC-20 token-fee transactions) the first depth-0 EVM frame is the protocol fee
     /// transfer rather than the user's main call. The wrapper opens in [`Self::start_transaction`]
-    /// and stays open across all top-level frames and [`crate::PostTxExtras::emit_post_tx_extras_for_tx`]
+    /// and stays open across all top-level frames and
+    /// [`crate::PostTxExtras::emit_post_tx_extras_for_tx`]
     /// until [`Self::finish_wrapped_root_call`] closes it with `failed = false`.
     ///
     /// Call it before the transaction starts, e.g. from [`crate::PreTxAdjust::adjust_tx_event`].

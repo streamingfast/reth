@@ -68,10 +68,8 @@ fn run_with_main_call(
     main_call_index: Option<u32>,
     txs: &[DriveTx],
 ) -> pb::sf::ethereum::r#type::v2::Block {
-    let accounts = [
-        (SENDER, balance_account(SENDER_BALANCE)),
-        (REVERTER, code_account(&REVERT_WITH_DATA, 0)),
-    ];
+    let accounts =
+        [(SENDER, balance_account(SENDER_BALANCE)), (REVERTER, code_account(&REVERT_WITH_DATA, 0))];
     let driver =
         BlockDriver::new(spec, &accounts).with_post_tx_extras(WrappedMainCall(main_call_index));
     if wrapped {
@@ -112,7 +110,9 @@ fn state_changes(
         .calls
         .iter()
         .flat_map(|call| &call.nonce_changes)
-        .map(|change| (change.ordinal, (change.address.clone(), change.old_value, change.new_value)))
+        .map(|change| {
+            (change.ordinal, (change.address.clone(), change.old_value, change.new_value))
+        })
         .collect();
     nonces.sort_by_key(|(ordinal, _)| *ordinal);
 
