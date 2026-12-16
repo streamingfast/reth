@@ -14,7 +14,7 @@
 
 use alloy_consensus::BlockHeader;
 use alloy_primitives::Sealable;
-use firehose_tracer::types::BlockEvent;
+use firehose_tracer::types::{BlockData, BlockEvent};
 use reth_node_api::NodePrimitives;
 use reth_primitives_traits::{Block as BlockTrait, BlockBody, SealedBlock};
 use std::{cell::RefMut, fmt::Debug, ops::DerefMut, sync::MutexGuard};
@@ -81,6 +81,15 @@ impl FirehoseBlockTracer<GlobalTracerGuard> {
     {
         Self::start_local::<N>(crate::tracer(), block, finalized)
     }
+
+    /// Like [`Self::start`], using pre-built [`BlockData`] (e.g. after chain-specific header
+    /// fields have been patched by [`crate::FirehoseLiveHooks::adjust_block_data`]).
+    pub fn start_with_block_data(
+        block: BlockData,
+        finalized: Option<firehose_tracer::types::FinalizedBlockRef>,
+    ) -> Self {
+        Self::start_local_with_block_data(crate::tracer(), block, finalized)
+    }
 }
 
 impl<G> FirehoseBlockTracer<G>
@@ -93,7 +102,7 @@ where
     /// This is intended for tests and one-off integration harnesses that need a self-contained
     /// tracer (e.g. one whose output writer is an in-memory buffer they can later inspect).
     pub fn start_local<N>(
-        mut tracer: G,
+        tracer: G,
         block: &SealedBlock<N::Block>,
         finalized: Option<firehose_tracer::types::FinalizedBlockRef>,
     ) -> Self
@@ -104,8 +113,16 @@ where
         <N::Block as BlockTrait>::Body: BlockBody,
         <<N::Block as BlockTrait>::Body as BlockBody>::OmmerHeader: BlockHeader + Sealable,
     {
-        let block_event =
-            BlockEvent { block: mapper::to_block_data(block), finalized, flash_block: None };
+        Self::start_local_with_block_data(tracer, mapper::to_block_data(block), finalized)
+    }
+
+    /// Variant of [`Self::start_with_block_data`] driving a caller-supplied tracer instance.
+    pub fn start_local_with_block_data(
+        mut tracer: G,
+        block: BlockData,
+        finalized: Option<firehose_tracer::types::FinalizedBlockRef>,
+    ) -> Self {
+        let block_event = BlockEvent { block, finalized, flash_block: None };
         tracer.on_block_start(block_event.clone());
         Self { inspector: FirehoseInspector::new(tracer), block_event, status: Status::Started }
     }

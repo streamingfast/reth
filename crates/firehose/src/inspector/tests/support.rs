@@ -4,7 +4,7 @@
 
 use crate::{
     inspector::*, run_wrapped_block, FirehoseBlockTracer, NoPostTxExtras, NoPreTxAdjust,
-    PreTxAdjust,
+    PostTxExtras, PreTxAdjust,
 };
 use alloy_consensus::{
     constants::{EMPTY_OMMER_ROOT_HASH, EMPTY_ROOT_HASH},
@@ -161,12 +161,13 @@ pub(super) fn drive_tx(
 ///
 /// `spec` selects the hardforks active in the block, so a test can pin behaviour on both sides
 /// of a fork boundary.
-pub(super) struct BlockDriver<'a, F = RethEvmFactory, A = NoPreTxAdjust> {
+pub(super) struct BlockDriver<'a, F = RethEvmFactory, A = NoPreTxAdjust, X = NoPostTxExtras> {
     spec: SpecId,
     accounts: &'a [(Address, AccountInfo)],
     coinbase: Address,
     evm_factory: F,
     adjust: A,
+    extras: X,
 }
 
 impl<'a> BlockDriver<'a> {
@@ -177,11 +178,12 @@ impl<'a> BlockDriver<'a> {
             coinbase: Address::ZERO,
             evm_factory: RethEvmFactory::default(),
             adjust: NoPreTxAdjust,
+            extras: NoPostTxExtras,
         }
     }
 }
 
-impl<'a, F, A> BlockDriver<'a, F, A> {
+impl<'a, F, A, X> BlockDriver<'a, F, A, X> {
     /// Sets the block beneficiary, credited the priority fee of every transaction.
     pub(super) const fn with_coinbase(mut self, coinbase: Address) -> Self {
         self.coinbase = coinbase;
@@ -189,15 +191,21 @@ impl<'a, F, A> BlockDriver<'a, F, A> {
     }
 
     /// Builds the block's EVM with `evm_factory` instead of the node's default one.
-    pub(super) fn with_evm_factory<F2>(self, evm_factory: F2) -> BlockDriver<'a, F2, A> {
-        let Self { spec, accounts, coinbase, adjust, .. } = self;
-        BlockDriver { spec, accounts, coinbase, evm_factory, adjust }
+    pub(super) fn with_evm_factory<F2>(self, evm_factory: F2) -> BlockDriver<'a, F2, A, X> {
+        let Self { spec, accounts, coinbase, adjust, extras, .. } = self;
+        BlockDriver { spec, accounts, coinbase, evm_factory, adjust, extras }
     }
 
     /// Installs a chain-specific [`PreTxAdjust`] hook on the executor.
-    pub(super) fn with_pre_tx_adjust<A2>(self, adjust: A2) -> BlockDriver<'a, F, A2> {
-        let Self { spec, accounts, coinbase, evm_factory, .. } = self;
-        BlockDriver { spec, accounts, coinbase, evm_factory, adjust }
+    pub(super) fn with_pre_tx_adjust<A2>(self, adjust: A2) -> BlockDriver<'a, F, A2, X> {
+        let Self { spec, accounts, coinbase, evm_factory, extras, .. } = self;
+        BlockDriver { spec, accounts, coinbase, evm_factory, adjust, extras }
+    }
+
+    /// Installs a chain-specific [`PostTxExtras`] hook on the executor.
+    pub(super) fn with_post_tx_extras<X2>(self, extras: X2) -> BlockDriver<'a, F, A, X2> {
+        let Self { spec, accounts, coinbase, evm_factory, adjust, .. } = self;
+        BlockDriver { spec, accounts, coinbase, evm_factory, adjust, extras }
     }
 
     pub(super) fn run(self, txs: &[DriveTx]) -> pb::sf::ethereum::r#type::v2::Block
@@ -205,6 +213,7 @@ impl<'a, F, A> BlockDriver<'a, F, A> {
         F: EvmFactory,
         EthEvmConfig<ChainSpec, F>: ConfigureEvm<Primitives = EthPrimitives>,
         for<'e> A: PreTxAdjust<EvmFor<'e, EthEvmConfig<ChainSpec, F>>>,
+        for<'e> X: PostTxExtras<EvmFor<'e, EthEvmConfig<ChainSpec, F>>>,
     {
         let evm_config =
             EthEvmConfig::new_with_evm_factory(chain_spec(self.spec), self.evm_factory);
@@ -276,7 +285,7 @@ impl<'a, F, A> BlockDriver<'a, F, A> {
             &block,
             &mut block_tracer,
             self.adjust,
-            NoPostTxExtras,
+            self.extras,
         )
         .expect("block executes");
         block_tracer.mark_verified();
@@ -465,6 +474,8 @@ pub(super) fn legacy_tx_event() -> firehose_tracer::types::TxEvent {
         blob_hashes: Vec::new(),
         set_code_authorizations: Vec::new(),
         account_abstraction_trx_input: None,
+        morph_trx_input: None,
+        morph_l1_message_trx_input: None,
     }
 }
 
