@@ -5,7 +5,7 @@ on:
     types:
       - closed
     branches:
-      - "release/reth-2.x"
+      - "release/morph-reth-2.x"
     paths:
       - "CHANGELOG.md"
   workflow_dispatch:
