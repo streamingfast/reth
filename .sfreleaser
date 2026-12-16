@@ -1,4 +1,4 @@
 global:
   language: rust
-  kind: application
+  kind: library
   variant: chain
