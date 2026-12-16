@@ -44,15 +44,15 @@ jobs:
           persist-credentials: false
       - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
       - run: .github/scripts/install_llvm.sh ubuntu
-      # Follows `rust-version` in Cargo.toml; the nightly toolchain is only for `rustfmt`.
+      # Tests follow `rust-version` in Cargo.toml. Formatting and clippy use the nightly pinned by
+      # lint.yml: the workspace allows lints that stable clippy does not know yet.
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
         with:
           toolchain: "1.100"
-          components: clippy
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
         with:
-          toolchain: nightly
-          components: rustfmt
+          toolchain: nightly-2026-11-18
+          components: clippy, rustfmt
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -68,8 +68,8 @@ jobs:
           fallback: none
 
       - name: Check formatting
-        run: cargo +nightly fmt --all --check
+        run: cargo +nightly-2026-11-18 fmt --all --check
       - name: Clippy
-        run: cargo +1.100 clippy -p reth-firehose -p reth-firehose-tests --all-targets --locked -- -D warnings
+        run: cargo +nightly-2026-11-18 clippy -p reth-firehose -p reth-firehose-tests --all-targets --locked -- -D warnings
       - name: Firehose tests
         run: cargo +1.100 nextest run --no-fail-fast --locked -p reth-firehose -p reth-firehose-tests
